@@ -16,7 +16,7 @@
  */
 import { spawn, type ChildProcess } from 'node:child_process';
 import { existsSync, mkdirSync } from 'node:fs';
-import { join, resolve } from 'node:path';
+import { isAbsolute, join, resolve } from 'node:path';
 import type { Logger } from 'cortico/core/types.ts';
 import { tcpAlive } from './browser-discovery.ts';
 import { raiseBrowserWindow, type RaiseResult } from './window-raise.ts';
@@ -70,7 +70,7 @@ export function chromeProfileDir(home: string): string {
  */
 export function ownBrowserArgs(opts: OwnBrowserOptions): string[] {
   const args = [
-    `--user-data-dir=${chromeProfileDir(opts.home)}`,
+    `--user-data-dir=${resolve(chromeProfileDir(opts.home))}`,
     `--remote-debugging-port=${opts.cdpPort}`,
     '--enable-automation', // Browser.getBrowserCommandLine 需要此开关才能核对 profile。
     '--remote-allow-origins=*',
@@ -100,6 +100,11 @@ interface VersionInfo {
 export interface ChromeProcessRow {
   pid: number;
   commandLine: string;
+}
+
+// 另一个进程的工作目录和当前盘符未知，不能用本进程的 resolve 推断它的目录。
+function fullWindowsPath(value: string): boolean {
+  return /^(?:[a-z]:[\\/]|[\\/]{2}[^\\/]+[\\/][^\\/]+)/i.test(value);
 }
 
 function normalizeWinPath(value: string): string {
@@ -143,7 +148,7 @@ function chromeArgs(commandLine: string): string[] | null {
  */
 export function pickProfileHolders(rows: readonly ChromeProcessRow[], profileDir: string): ChromeProcessRow[] {
   const needle = normalizeWinPath(profileDir);
-  if (needle === '') return [];
+  if (!fullWindowsPath(needle)) return [];
   return rows.filter((row) => {
     const args = chromeArgs(row.commandLine);
     if (!args || args.includes('--') || args.some(arg => /^(?:--?|\/)type(?:=|$)/i.test(arg))) return false;
@@ -267,14 +272,21 @@ export class OwnBrowser {
     const prefix = '--user-data-dir=';
     const profiles = args.filter((arg): arg is string => typeof arg === 'string' && arg.startsWith(prefix));
     const normalize = (path: string) => process.platform === 'win32' ? normalizeWinPath(resolve(path)) : resolve(path);
-    if (profiles.length !== 1 || !profiles[0].slice(prefix.length) ||
-        normalize(profiles[0].slice(prefix.length)) !== normalize(chromeProfileDir(this.opts.home))) throw conflict;
+    if (profiles.length !== 1) throw conflict;
+    const actual = profiles[0].slice(prefix.length);
+    if (!(process.platform === 'win32' ? fullWindowsPath(actual) : isAbsolute(actual)) ||
+        normalize(actual) !== normalize(chromeProfileDir(this.opts.home))) throw conflict;
   }
 
   private child: ChildProcess | null = null;
   private lastError = '';
 
-  constructor(private readonly opts: OwnBrowserOptions) {}
+  private readonly opts: OwnBrowserOptions;
+
+  constructor(opts: OwnBrowserOptions) {
+    const home = opts.home.trim();
+    this.opts = { ...opts, home: home ? resolve(home) : '' };
+  }
 
   /** 只在自己 spawn 成功后才为真；复用来的实例不动它。 */
   get owned(): boolean {

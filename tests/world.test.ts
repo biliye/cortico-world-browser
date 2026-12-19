@@ -3,7 +3,7 @@ import { BilibiliSession } from '../src/video/session.ts';
 import { createServer } from 'node:http';
 import { mkdirSync, mkdtempSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
-import { join } from 'node:path';
+import { join, resolve } from 'node:path';
 import { createRequire } from 'node:module';
 import type { AddressInfo } from 'node:net';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
@@ -819,7 +819,7 @@ describe('失败归类（决定回执贴哪句话）', () => {
 describe('她自己的浏览器实例', () => {
   it('启动参数：屏幕外 + 让"页面能活"的那几条都在（谁删掉谁负责）', () => {
     const args = ownBrowserArgs({ exePath: 'chrome.exe', home: 'H', cdpPort: 9223 });
-    expect(args).toContain(`--user-data-dir=${chromeProfileDir('H')}`);
+    expect(args).toContain(`--user-data-dir=${resolve(chromeProfileDir('H'))}`);
     expect(args).toContain('--remote-debugging-port=9223');
     expect(args).toContain('--remote-allow-origins=*');
     expect(args).toContain('--enable-automation');
@@ -887,6 +887,23 @@ describe('她自己的浏览器实例', () => {
     expect((await call(world, 'browser_tabs')).text).toContain('冲突');
     expect((await call(world, 'browser_open', {url:'example.test'})).failed).toBe(true);
     expect(fake.controls.methods.filter(m => m !== 'Browser.getBrowserCommandLine')).toEqual([]);
+  });
+
+  it('配置允许相对目录，但不能据此复用或清理报告相对路径的进程', async () => {
+    const fake = await makeFake();
+    const home = 'relative-test';
+    const profile = chromeProfileDir(home);
+    const own = new OwnBrowser({exePath:'', home, cdpPort:fake.port});
+    const version = await own.probe();
+    expect(version).toBeTruthy();
+    fake.controls.profile = profile;
+    await expect(own.verify(version!)).rejects.toThrow('冲突');
+    fake.controls.profile = resolve(profile);
+    await expect(own.verify(version!)).resolves.toBeUndefined();
+    for (const path of [profile, 'C:' + profile, '\\' + profile]) {
+      const commandLine = 'chrome.exe "--user-data-dir=' + path + '"';
+      expect(pickProfileHolders([{pid:1, commandLine}], path)).toEqual([]);
+    }
   });
 
   it('重连时重新核验专属 profile，包括补拉机会已用完的情况', async () => {

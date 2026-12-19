@@ -16,7 +16,21 @@ const READ_SOURCE = `(selector, maxChars) => {
   let buf = '';
   let separator = '';
   let truncated = false;
+  // 正文截断后，只读完已经进入的链接。嵌套的插槽链接也有各自的标签预算。
+  const labelLimit = 120;
+  const active = [];
+  const done = () => truncated && active.every(label => label.clipped);
+  const appendLabel = (value) => {
+    for (const label of active) {
+      if (label.clipped) continue;
+      const text = (label.text + value).replace(/\\s+/g, ' ').trimStart();
+      label.clipped = text.trimEnd().length > labelLimit;
+      label.text = text.slice(0, labelLimit + 1);
+    }
+  };
   const addText = (value) => {
+    appendLabel(value);
+    if (truncated) return;
     const text = String(value ?? '').replace(/\\s+/g, ' ').trim();
     if (!text) return;
     const chunk = (buf ? separator : '') + text;
@@ -26,11 +40,15 @@ const READ_SOURCE = `(selector, maxChars) => {
     separator = ' ';
   };
   const visit = (node, depth) => {
-    if (truncated || depth > 128) return;
+    if (done()) return;
+    if (depth > 128) {
+      for (const label of active) label.clipped = true;
+      return;
+    }
     if (node.nodeType === 9 || node.nodeType === 11) {
       // 同源 iframe 的 Document 与开放的 ShadowRoot。
       for (const child of node.childNodes) {
-        if (truncated) break;
+        if (done()) break;
         visit(child, depth + 1);
       }
       return;
@@ -39,10 +57,19 @@ const READ_SOURCE = `(selector, maxChars) => {
       const el = node;
       const tag = el.tagName.toLowerCase();
       if (tag === 'script' || tag === 'style' || tag === 'noscript' || tag === 'template' || tag === 'svg') return;
+      const anchor = tag === 'a' && el.href;
+      if (anchor || active.length) {
+        const style = el.ownerDocument.defaultView.getComputedStyle(el);
+        // slot 通常为 display:contents，自身没有盒子，仍需遍历实际分配的内容。
+        if (el.hidden || style.display === 'none' || style.visibility !== 'visible' ||
+            style.opacity === '0' || style.contentVisibility === 'hidden' ||
+            (style.display !== 'contents' && !el.checkVisibility({opacityProperty:true}))) return;
+      }
       const isBlock = blocks.indexOf(' ' + tag + ' ') >= 0;
-      if (isBlock) separator = '\\n';
-      // 标签取自同一次合成树遍历，避免 innerText/textContent 把 slot 备用文字带回来。
-      const linkStart = tag === 'a' && el.href && !seen.has(el.href) && links.length < 21 ? buf.length : -1;
+      if (isBlock) { separator = '\\n'; appendLabel(' '); }
+      const label = anchor && !truncated && !seen.has(el.href) && links.length < 21
+        ? {text:'', clipped:false} : null;
+      if (label) active.push(label);
       if (el.shadowRoot) {
         visit(el.shadowRoot, depth + 1);
       } else if (tag === 'iframe' || tag === 'frame') {
@@ -51,15 +78,16 @@ const READ_SOURCE = `(selector, maxChars) => {
         // flatten 会在没有分配时展开备用内容，宿主的其他子节点不再重复遍历。
         const children = tag === 'slot' && el.getRootNode().host ? el.assignedNodes({ flatten: true }) : el.childNodes;
         for (const child of children) {
-          if (truncated) break;
+          if (done()) break;
           visit(child, depth + 1);
         }
       }
-      if (linkStart >= 0 && !seen.has(el.href) && links.length < 21) {
-        const label = buf.slice(linkStart).trim().replace(/\\s+/g, ' ').slice(0, 120);
-        if (label) { seen.add(el.href); links.push({ text: label, url: el.href }); }
+      if (label) {
+        active.pop();
+        const text = label.clipped ? label.text.slice(0, labelLimit - 1).trimEnd() + '…' : label.text.trimEnd();
+        if (text && !seen.has(el.href) && links.length < 21) { seen.add(el.href); links.push({text, url:el.href}); }
       }
-      if (isBlock) separator = '\\n';
+      if (isBlock) { separator = '\\n'; appendLabel(' '); }
       return;
     }
     if (node.nodeType === 3) addText(node.nodeValue);
@@ -113,14 +141,16 @@ const TYPE_SOURCE = `async (selector, value, submit) => {
     const proto = tag === 'textarea' ? HTMLTextAreaElement.prototype : HTMLInputElement.prototype;
     const desc = Object.getOwnPropertyDescriptor(proto, 'value');
     const kind = el.type;
-    const expected = tag === 'textarea' ? value.replace(/\\r\\n?/g, '\\n') : value;
+    // 用副本保存浏览器认可的本地日期时间（零秒会省略），事件后仍须与它完全一致。
+    const probe = el.cloneNode(false);
+    probe.value = value;
+    if (kind === 'datetime-local' && value !== '' && probe.value === '') return rejected;
+    const expected = kind === 'datetime-local' ? probe.value :
+      tag === 'textarea' ? value.replace(/\\r\\n?/g, '\\n') : value;
     const acceptsValue = field => field.type === kind && (field.value === expected ||
       (kind === 'color' && /^#[a-f0-9]{6}$/i.test(value) && field.value === value.toLowerCase()) ||
       (kind === 'range' && /^-?(?:\\d+|\\d*\\.\\d+)(?:e[+-]?\\d+)?$/i.test(value) && field.valueAsNumber === Number(value)));
     matches = () => acceptsValue(el);
-    // 先在副本上检查浏览器会不会清空或截断输入，保留原值。
-    const probe = el.cloneNode(false);
-    probe.value = value;
     if (!acceptsValue(probe)) return rejected;
     el.focus();
     if (desc && desc.set) desc.set.call(el, value); else el.value = value;

@@ -164,6 +164,40 @@ try {
   assert.equal((await evaluate(typeExpression('#plain', 'oops', false)) as {ok:boolean}).ok, false);
   assert.equal((await evaluate(typeExpression('#locked', 'oops', false)) as {ok:boolean}).ok, false);
   assert.equal(await evaluate('document.querySelector("#plain").textContent'), 'unchanged');
+  // 正文预算与链接标签分开，隐藏的操作文案、旧价都不能混进可见标签。
+  await evaluate(`document.body.innerHTML = ${JSON.stringify(`
+    <div id="labels">
+      <a href="#one"><span hidden>Delete</span>Cancel</a>
+      <a href="#two"><span style="display:none">From $12</span>$24</a>
+      <a href="#three"><span style="visibility:hidden">Old</span>New</a>
+      <a href="#four" hidden>Hidden</a>
+    </div>
+    <div id="limit">${'x'.repeat(196)}<a href="#test">Pay <span>later</span></a></div>
+    <div id="long"><a href="#long">${'y'.repeat(130)}</a></div>
+    <form onsubmit="event.preventDefault(); times.push(new FormData(this).get('when'))">
+      <input id="when" name="when" type="datetime-local" step="1">
+    </form>`)}`);
+  const labels = async (selector: string, limit = 200) => {
+    const result = await evaluate(readExpression(selector, limit)) as {links:{text:string}[]};
+    return result.links.map(link => link.text);
+  };
+  assert.deepEqual(await labels('#labels'), ['Cancel', '$24', 'New']);
+  assert.deepEqual(await labels('#limit'), ['Pay later']);
+  assert.deepEqual(await labels('#limit', 400), ['Pay later']);
+  assert.equal((await evaluate(readExpression('#limit', 200)) as {truncated:boolean}).truncated, true);
+  assert.deepEqual(await labels('#long'), ['y'.repeat(119) + '…']);
+
+  await evaluate('window.times = []');
+  assert.equal(await fill('#when', '2026-12-19T15:30:00'), true);
+  assert.equal(await fill('#when', '2026-12-19T15:30'), true);
+  assert.equal(await fill('#when', '2026-12-19T15:30:45'), true);
+  assert.deepEqual(await evaluate('times'), ['2026-12-19T15:30', '2026-12-19T15:30', '2026-12-19T15:30:45']);
+  await evaluate('window.times = []');
+  assert.equal(await fill('#when', '2026-02-30T15:30:00'), false);
+  assert.equal(await evaluate('document.querySelector("#when").value'), '2026-12-19T15:30:45');
+  await evaluate('document.querySelector("#when").onchange = function(){ this.value = "2026-12-19T16:30"; }');
+  assert.equal(await fill('#when', '2026-12-19T15:30:00'), false);
+  assert.deepEqual(await evaluate('times'), []);
   await assert.rejects(engine.navigate(target, base + '/broken', timeout), /net::ERR_/);
   await engine.close(target, timeout);
   console.log('PASS: upload and readback, shadow DOM, frame, truncation, Google fixture, forms, failed navigation, close');
