@@ -124,9 +124,12 @@ export class BilibiliSession {
   constructor(private readonly opts: BilibiliSessionOptions) {
     this.cfg = opts.cfg;
     this.jar = new CookieJar();
-    this.qr = new QrLogin({ jar: this.jar, onAuthorized: (cookies) => this.exclusive(async () => {
+    this.qr = new QrLogin({ jar: this.jar, onAuthorized: (cookies, current) => this.exclusive(async () => {
+      // 授权回调排队期间，操作员可能已取消扫码或登出。
+      if (!current()) return;
       await this.openBrowser('bot');
       await this.leaveWatching();
+      if (!current()) return;
       await this.browser.applyCookies(cookies);
       await this.navigate(HOME_URL);
       this.mode = 'browsing';
@@ -781,14 +784,20 @@ export class BilibiliSession {
         return { status: s.status, detail: s.detail ?? this.identity.detail ?? null, verified: this.identityVerified, startedAt: s.startedAt ?? null, uname: this.identity.uname ?? null, isLogin: this.identity.isLogin, expiresAt: null };
       }
       if (method === 'start') { await this.qr.start(); return { ok: true }; }
+      if (method === 'cancel') { this.qr.cancel(); return { ok: true }; }
       if (method === 'logout') return this.exclusive(async () => {
-        this.qr.logout();
-        if (this.browser.connected) {
-          await this.leaveWatching();
+        this.qr.cancel();
+        this.identityVerified = false;
+        try {
+          if (this.browser.connected) await this.leaveWatching();
           await this.browser.clearCookies();
           await this.navigate(HOME_URL);
+          await this.refreshIdentity();
+        } catch (err) {
+          throw new BrowserRefusal('未确认 B 站登出，请重新核验登录。' + (err as Error).message);
         }
-        await this.refreshIdentity();
+        if (!this.identityVerified) throw new BrowserRefusal('未确认 B 站登出，请重新核验登录。');
+        if (this.identity.isLogin) throw new BrowserRefusal('B 站登出未完成，核验时仍处于登录状态。');
         return {ok: true};
       });
       if (method === 'refresh') return this.exclusive(async () => { await this.openBrowser('bot'); await this.refreshIdentity(); return { isLogin: this.identity.isLogin, uname: this.identity.uname ?? null }; });

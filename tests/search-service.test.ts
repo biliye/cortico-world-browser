@@ -231,6 +231,31 @@ describe('搜索路由与协议', () => {
 });
 
 describe('抓取与密钥设置', () => {
+  it.each(['deepseek', 'tavily'] as const)('%s 抓取结构错误时切换，有效空结果或指定引擎时停止', async first => {
+    cfg.search.order = first;
+    cfg.search.fallbackEnabled = true;
+    const url = 'https://example.org';
+    const invalid = first === 'deepseek' ? [{}, {content:123}] : [{}, {results:{}}, {results:[{}]}];
+    for (const body of invalid) {
+      calls = [];
+      respond = (call, res) => json(res, calls.length === 1 ? body :
+        call.path === '/extract' ? {results:[{raw_content:'backup'}]} : {content:'backup'});
+      const result = await service.fetchPage({url}, ctx());
+      expect(result.text).toContain('backup');
+      expect(result.text).toContain('已尝试');
+      expect(calls.map(c => c.path)).toEqual(first === 'deepseek' ? ['/v1/tools/fetch','/extract'] : ['/extract','/v1/tools/fetch']);
+      calls = [];
+      expect((await service.fetchPage({url, engine:first}, ctx())).failed).toBe(true);
+      expect(calls).toHaveLength(1);
+    }
+    for (const body of first === 'deepseek' ? [{content:' '}] : [{results:[]}, {results:[{raw_content:''}]}]) {
+      calls = [];
+      respond = (_, res) => json(res, body);
+      expect((await service.fetchPage({url}, ctx())).failed).toBe(true);
+      expect(calls).toHaveLength(1);
+    }
+  });
+
   it.each(['deepseek', 'tavily'] as const)('%s 抓取统一为正文，截断时明确标记', async engine => {
     respond = (_call, res) => json(res, engine === 'deepseek' ? { title: 'Article', content: 'x'.repeat(250) } : { results: [{ url: 'https://example.org', raw_content: 'x'.repeat(250) }], failed_results: [] });
     const out = await service.fetchPage({ engine, url: 'https://example.org', maxChars: 200 }, ctx());

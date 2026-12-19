@@ -54,7 +54,7 @@ const authPanel: WebUiPanel = {
       qrBox.replaceChildren();
       if (!startedAt) return;
       const blob = await ctx.invokeBinary('qr');
-      if (ctx.signal.aborted) return;
+      if (ctx.signal.aborted || shownQrAt !== startedAt) return;
       const img = ui.h('img');
       img.alt = '登录二维码';
       img.width = 240;
@@ -78,7 +78,8 @@ const authPanel: WebUiPanel = {
       row.append(ui.h('span', 'grow'));
       row.append(ui.button(s.isLogin ? '重新扫码' : '生成二维码', { variant: 'primary', onClick: () => void act('start') }));
       row.append(ui.button('核验登录', { onClick: () => void act('refresh') }));
-      if (s.isLogin || s.status !== 'none') row.append(ui.button('登出', { variant: 'danger', onClick: () => void act('logout') }));
+      if (polling) row.append(ui.button('取消扫码', { onClick: () => void act('cancel') }));
+      if (s.isLogin || s.status === 'authorized') row.append(ui.button('登出', { variant: 'danger', onClick: () => void act('logout') }));
       body.append(row);
       if (s.detail) body.append(ui.msgline(s.detail, s.status === 'error'));
       await showQr(polling ? s.startedAt : null);

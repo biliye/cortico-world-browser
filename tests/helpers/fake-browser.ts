@@ -84,6 +84,7 @@ export async function fakeBrowser(): Promise<FakeBrowser> {
   let seq = 0;
   let sessionSeq = 0;
   let mounted: Array<{ name: string; size: number }> = [];
+  const previous = new Map<string, string>();
   /** sessionId → targetId：会话级的求值要知道自己在哪个页面上。 */
   const sessions = new Map<string, string>();
 
@@ -180,6 +181,19 @@ export async function fakeBrowser(): Promise<FakeBrowser> {
         return { result: {} };
       case 'Page.captureScreenshot':
         return { result: { data: Buffer.from([0x89, 0x50, 0x4e, 0x47]).toString('base64') } };
+      case 'Page.getNavigationHistory': {
+        const page = pageOf(msg.sessionId)!;
+        const entries = previous.has(page.targetId) ? [{id:1}, {id:2}] : [{id:1}];
+        return { result: { currentIndex: entries.length - 1, entries } };
+      }
+      case 'Page.navigateToHistoryEntry': {
+        const page = pageOf(msg.sessionId)!;
+        if (params.entryId !== 1 || !previous.has(page.targetId)) return { error: {code:-32000, message:'Invalid history entry'} };
+        page.url = previous.get(page.targetId)!;
+        previous.delete(page.targetId);
+        controls.backs++;
+        return { result: {} };
+      }
       case 'Page.navigate': {
         const url = String(params.url ?? '');
         controls.navBodies.push(url);
@@ -187,7 +201,7 @@ export async function fakeBrowser(): Promise<FakeBrowser> {
         if (controls.navErrorText) return { result: { frameId: 'frame-1', errorText: controls.navErrorText } };
         if (controls.navError) return { error: { code: -32000, message: controls.navError } };
         const page = pageOf(msg.sessionId);
-        if (page) page.url = url;
+        if (page) { previous.set(page.targetId, page.url); page.url = url; }
         return { result: { frameId: 'frame-1' } };
       }
       case 'Runtime.evaluate': {
@@ -212,6 +226,7 @@ export async function fakeBrowser(): Promise<FakeBrowser> {
       case 'DOM.resolveNode':
         return { result: { object: { objectId: 'file' } } };
       case 'Runtime.callFunctionOn':
+        if (params.objectId === 'file') return { result: { result: { objectId: 'check' } } };
         return { result: { result: { value: { disabled: false, multiple: true, files: mounted } } } };
       case 'Runtime.releaseObject':
         return { result: {} };
@@ -268,10 +283,6 @@ export async function fakeBrowser(): Promise<FakeBrowser> {
       const px = /scrollBy\(0, -?(\d+)\)/.exec(expression)?.[1] ?? '3000';
       controls.clicks.push(up ? 'up' : 'down');
       return up ? `scrolled up ${px}px` : `scrolled down ${px}px`;
-    }
-    if (expression.includes('history.back()')) {
-      controls.backs += 1;
-      return null;
     }
     return null;
   };

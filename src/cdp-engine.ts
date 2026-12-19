@@ -566,6 +566,17 @@ export class CdpEngine {
         if (!hit || !el.contains(hit) || hit.closest(':disabled, [aria-disabled="true"]')) {
           return { error: '点击位置被遮挡或不可用，请重新查看页面' };
         }
+        // 按钮内的文字或图标可代为命中，列表行内的另一个操作不能代替整行。
+        const action = 'button, a[href], area[href], input, select, textarea, label, summary, iframe, ' +
+          'audio[controls], video[controls], [contenteditable]:not([contenteditable="false"]), [tabindex], [onclick]';
+        const roles = new Set(['button','link','checkbox','radio','switch','combobox','textbox','searchbox',
+          'listbox','option','menuitem','menuitemcheckbox','menuitemradio','slider','spinbutton','tab','treeitem','scrollbar']);
+        for (let child = hit; child !== el; child = child.parentElement) {
+          const interactive = (child.getAttribute('role') || '').toLowerCase().split(/\\s+/).some(r => roles.has(r));
+          if (child.matches(action) || child.onclick || interactive) {
+            return { error: '点击位置命中另一个可操作控件，未点击，请核对目标选择器' };
+          }
+        }
         return { x, y, tag: el.tagName, text: (el.textContent || '').slice(0, 100) };
       })()`,
         returnByValue: true,
@@ -612,23 +623,37 @@ export class CdpEngine {
     const resolved = await this.send('DOM.resolveNode', { nodeId }, sessionId, timeoutMs);
     const objectId = (resolved.object as { objectId?: string } | undefined)?.objectId;
     if (!objectId) throw new EngineError('无法核验上传控件', 400);
-    const inspect = async () => {
-      const reply = await this.send('Runtime.callFunctionOn', {
-        objectId, returnByValue: true,
+    let checkId: string | undefined;
+    try {
+      // 用页内闭包保留原表单对象，能识别相同 id 的替换表单，也不在 DOM 上写标记。
+      const check = await this.send('Runtime.callFunctionOn', {
+        objectId,
         functionDeclaration: `function () {
-          if (!this.isConnected || !(this instanceof HTMLInputElement) || this.type !== 'file') return null;
-          const files = Array.from(this.files, file => ({name: file.name, size: file.size}));
-          return {disabled: this.matches(':disabled'), multiple: this.multiple, files};
+          const form = this.form, name = this.name;
+          return () => {
+            if (!this.isConnected || !(this instanceof HTMLInputElement) || this.type !== 'file') return null;
+            const files = Array.from(this.files, file => ({name: file.name, size: file.size}));
+            const detached = !!(form && name) && (this.form !== form || this.name !== name || this.matches(':disabled'));
+            return {disabled: this.matches(':disabled'), multiple: this.multiple, detached, files};
+          };
         }`,
       }, sessionId, timeoutMs);
-      return reply.result?.value as { disabled: boolean; multiple: boolean; files: typeof expected } | null;
-    };
-    try {
+      checkId = check.result?.objectId;
+      if (!checkId) throw new EngineError('无法核验上传控件', 400);
+      const inspect = async () => {
+        const reply = await this.send('Runtime.callFunctionOn', {
+          objectId: checkId, returnByValue: true, functionDeclaration: 'function () { return this(); }',
+        }, sessionId, timeoutMs);
+        return reply.result?.value as { disabled: boolean; multiple: boolean; detached: boolean; files: typeof expected } | null;
+      };
       const field = await inspect();
       if (!field || field.disabled) throw new EngineError('目标不是可用的文件上传控件', 400);
       if (files.length > 1 && !field.multiple) throw new EngineError('此控件只允许上传一个文件，未挂载任何文件', 400);
       await this.send('DOM.setFileInputFiles', { nodeId, files: [...files] }, sessionId, timeoutMs);
       const actual = await inspect().catch(() => null);
+      if (actual?.detached) {
+        throw new EngineError('附件字段已更改或禁用，无法确认会随原表单提交。页面可能已处理附件，请先核对，勿直接重传', 400);
+      }
       const mounted = actual?.files;
       if (!Array.isArray(mounted) || mounted.length !== expected.length ||
           expected.some(({name, size}, i) => mounted[i]?.name !== name || mounted[i]?.size !== size)) {
@@ -636,6 +661,7 @@ export class CdpEngine {
       }
       return mounted.length;
     } finally {
+      if (checkId) await this.send('Runtime.releaseObject', { objectId: checkId }, sessionId, timeoutMs).catch(() => {});
       await this.send('Runtime.releaseObject', { objectId }, sessionId, timeoutMs).catch(() => {});
     }
   }
@@ -680,10 +706,31 @@ export class CdpEngine {
     }
   }
 
-  async back(target: string, timeoutMs: number): Promise<void> {
+  async back(target: string, timeoutMs: number): Promise<boolean> {
     const sessionId = await this.session(target, timeoutMs);
-    await this.send('Runtime.evaluate', { expression: 'history.back()' }, sessionId, timeoutMs);
-    await this.waitForLoad(sessionId, timeoutMs);
+    const history = async () => {
+      const { currentIndex, entries } = await this.send('Page.getNavigationHistory', {}, sessionId, timeoutMs);
+      if (typeof currentIndex !== 'number' || !Array.isArray(entries) || typeof entries[currentIndex]?.id !== 'number') {
+        throw new EngineError('无法读取页面历史', 500);
+      }
+      return { current: entries[currentIndex].id as number, previous: entries[currentIndex - 1]?.id as number | undefined };
+    };
+    const { current, previous } = await history();
+    if (previous === undefined) return false;
+    await this.send('Page.navigateToHistoryEntry', { entryId: previous }, sessionId, timeoutMs);
+    // 同一 URL 也能有多条历史。旧页可能已 complete，先等条目切换再查加载状态。
+    const deadline = Date.now() + Math.min(timeoutMs, 15_000);
+    do {
+      const id = (await history()).current;
+      if (id === previous) {
+        await this.waitForLoad(sessionId, timeoutMs);
+        if ((await history()).current === previous) return true;
+        break;
+      }
+      if (id !== current) break;
+      await sleep(100);
+    } while (Date.now() < deadline);
+    throw new EngineError('未能确认回到上一条历史记录，请先查看当前页面', 400);
   }
 
   async close(target: string, timeoutMs: number): Promise<void> {
@@ -821,7 +868,7 @@ interface CdpMessage {
 
 type CdpResponse = { id?: number; error?: unknown; result?: unknown };
 type CdpResult = Record<string, unknown> & {
-  result?: { value?: unknown; type?: unknown };
+  result?: { value?: unknown; type?: unknown; objectId?: string };
   exceptionDetails?: { text?: unknown };
   targetInfos?: unknown;
   targetId?: unknown;

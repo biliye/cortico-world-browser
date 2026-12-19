@@ -60,7 +60,7 @@ interface BookmarkHit {
 
 /** node:sqlite 打开的库，我们用到的面。 */
 interface SqliteDatabase {
-  prepare: (sql: string) => { all: () => unknown[] };
+  prepare: (sql: string) => { all: (...params: string[]) => unknown[] };
   close: () => void;
 }
 
@@ -271,10 +271,8 @@ function searchHistory(
     const db = sqlite(tmp);
     try {
       const conds = ['last_visit_time > 0'];
-      for (const kw of keywords) {
-        const esc = kw.toLowerCase().replace(/'/g, "''");
-        conds.push(`LOWER(title || ' ' || url) LIKE '%${esc}%'`);
-      }
+      const needles = keywords.map(kw => kw.toLowerCase());
+      conds.push(...needles.map(() => "instr(lower(coalesce(title, '') || ' ' || url), ?) > 0"));
       if (since) {
         const webkitUs = BigInt(since.getTime()) * 1000n + WEBKIT_EPOCH_DIFF_US;
         conds.push(`last_visit_time >= ${webkitUs}`);
@@ -286,7 +284,7 @@ function searchHistory(
         visit_count
         FROM urls WHERE ${conds.join(' AND ')}
         ORDER BY ${orderBy} LIMIT ${limitClause};`;
-      const rows = db.prepare(sql).all() as Array<{ title?: unknown; url?: unknown; visit?: unknown; visit_count?: unknown }>;
+      const rows = db.prepare(sql).all(...needles) as Array<{ title?: unknown; url?: unknown; visit?: unknown; visit_count?: unknown }>;
       return rows.map((row) => ({
         browser: browserLabel,
         profile: profileName,

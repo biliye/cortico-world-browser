@@ -78,7 +78,12 @@ try {
     if (!result.ok) throw new Error(result.error);
     return result.value;
   };
+  assert.equal(await engine.back(target, timeout), false);
   await engine.navigate(target, base, timeout);
+  await evaluate('history.replaceState({n:1}, "")');
+  await evaluate('history.pushState({n:2}, "")');
+  assert.equal(await engine.back(target, timeout), true);
+  assert.equal(await evaluate('history.state.n'), 1);
   const file = join(profile, 'fixture.txt');
   writeFileSync(file, 'local upload');
   await engine.setFiles(target, '#file', [file], timeout);
@@ -223,6 +228,59 @@ try {
   await evaluate('document.querySelector("#when").onchange = function(){ this.value = "2026-12-19T16:30"; }');
   assert.equal(await fill('#when', '2026-12-19T15:30:00'), false);
   assert.deepEqual(await evaluate('times'), []);
+  await evaluate(`document.body.innerHTML = ${JSON.stringify(`
+    <div id="read">
+      <div hidden>${'Expired '.repeat(60)}<a id="gone" style="display:contents" href="#same">Expired</a></div>
+      <div style="opacity:0">Old</div><div style="content-visibility:hidden">Old</div>
+      <div style="visibility:hidden">Old<span style="visibility:visible">New</span></div>
+      <a style="display:contents" href="#same">Active</a>
+    </div>
+    <div id="row" style="width:300px;height:50px" onclick="window.rowHits++">
+      <button id="remove" style="width:100%;height:100%" onclick="event.stopPropagation();window.deleteHits++"><span>Delete</span></button>
+    </div>
+    <form id="a" onsubmit="event.preventDefault();window.posted++">
+      <input id="upload" name="att" type="file">
+      <input id="short" minlength="3" maxlength="4">
+      <textarea id="note" maxlength="3" minlength="2"></textarea>
+      <input id="number" type="number" maxlength="1">
+      <input name="action"><input id="redirect" onchange="this.form.setAttribute('action','/other')">
+    </form><form id="b"></form>`)}`);
+  const read = await evaluate(readExpression('#read', 200)) as {text:string;truncated:boolean};
+  assert.match(read.text, /^New\s+Active$/);
+  assert.equal(read.truncated, false);
+  assert.deepEqual(await labels('#read'), ['Active']);
+  assert.deepEqual(await labels('#gone'), []);
+  await evaluate('window.rowHits = window.deleteHits = window.posted = 0');
+  await assert.rejects(engine.click(target, '#row', true, timeout), /另一个可操作控件/);
+  assert.deepEqual(await evaluate('[rowHits,deleteHits]'), [0,0]);
+  await engine.click(target, '#remove', true, timeout);
+  assert.deepEqual(await evaluate('[rowHits,deleteHits]'), [0,1]);
+  for (const node of ['<a href="#go">Go</a>', '<div role="button">Pick</div>', '<input>']) {
+    await evaluate(`document.querySelector('#row').innerHTML = ${JSON.stringify(node)}`);
+    await evaluate('document.querySelector("#row > *").style.cssText = "display:block;width:100%;height:100%"');
+    await assert.rejects(engine.click(target, '#row', true, timeout), /另一个可操作控件/);
+  }
+  assert.equal(await engine.setFiles(target, '#upload', [file], timeout), 1);
+  for (const change of ['this.disabled=true', 'this.name=""', 'this.name="other"', 'this.setAttribute("form","b")']) {
+    await evaluate(`document.querySelector('#upload').outerHTML = '<input id="upload" name="att" type="file">'`);
+    await evaluate(`document.querySelector('#upload').onchange = function(){ ${change} }`);
+    await assert.rejects(engine.setFiles(target, '#upload', [file], timeout), /先核对.*重传/);
+    assert.equal(await evaluate('document.querySelector("#upload").files.length'), 1);
+  }
+  for (const [selector, value] of [['#short','12345'], ['#short','12'], ['#note','a'], ['#note','😀😀']]) {
+    assert.equal(await fill(selector, value), false);
+  }
+  assert.equal(await evaluate('posted'), 0);
+  assert.equal((await evaluate(typeExpression('#short', '1', false)) as {ok:boolean}).ok, true);
+  assert.equal(await fill('#short',''), true);
+  assert.equal(await fill('#note','a\r\nb'), true);
+  assert.equal(await fill('#number','123'), true);
+  assert.equal(await evaluate('posted'), 3);
+  assert.equal(await fill('#redirect','changed'), false);
+  assert.equal(await evaluate('posted'), 3);
+  await engine.navigate(target, base + '/next', timeout);
+  assert.equal(await engine.back(target, timeout), true);
+  assert.equal(await evaluate('location.pathname'), '/');
   await assert.rejects(engine.navigate(target, base + '/broken', timeout), /net::ERR_/);
   await engine.close(target, timeout);
   console.log('PASS: upload and readback, shadow DOM, frame, truncation, Google fixture, forms, failed navigation, close');

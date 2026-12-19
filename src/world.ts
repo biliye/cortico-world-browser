@@ -1104,8 +1104,9 @@ export class BrowserWorld implements World {
     if (notReady) return fail(notReady);
 
     try {
-      if (back) await this.engine.back(target, this.navTimeout());
-      else await this.engine.navigate(target, withScheme(url), this.navTimeout());
+      if (back) {
+        if (!await this.engine.back(target, this.navTimeout())) return fail('当前页面没有可后退的历史记录。');
+      } else await this.engine.navigate(target, withScheme(url), this.navTimeout());
       const info = await this.engine.info(target, this.timeout()).catch(() => null);
       const where = info ? `${truncate(info.title, 150) || '(无标题)'} · ${displayUrl(info.url)}（${info.ready}）` : '页面已响应';
       return { text: `${back ? '已后退' : '已导航'}：${where}` };

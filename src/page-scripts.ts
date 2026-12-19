@@ -41,8 +41,14 @@ const READ_SOURCE = `(selector, maxChars) => {
     buf += chunk.slice(0, remaining);
     separator = inLink && !raw.endsWith(' ') ? '' : ' ';
   };
-  // 是否位于链接内与这个 URL 是否还需要记录是两件事。
-  const visit = (node, depth, linkStyle = null) => {
+  const hidesTree = (el, style) => style.display === 'none' || style.opacity === '0' ||
+    style.contentVisibility === 'hidden' ||
+    (style.display !== 'contents' && !el.checkVisibility({opacityProperty:true}));
+  // 指定 selector 可能直接落在隐藏祖先内的 display:contents 上。
+  for (let p = root.parentElement; p; p = p.parentElement) {
+    if (hidesTree(p, getComputedStyle(p))) return out;
+  }
+  const visit = (node, depth, inLink = false, visible = true) => {
     if (done()) return;
     if (depth > 128) {
       for (const label of active) label.clipped = true;
@@ -52,7 +58,7 @@ const READ_SOURCE = `(selector, maxChars) => {
       // 同源 iframe 的 Document 与开放的 ShadowRoot。
       for (const child of node.childNodes) {
         if (done()) break;
-        visit(child, depth + 1, linkStyle);
+        visit(child, depth + 1, inLink, visible);
       }
       return;
     }
@@ -61,29 +67,30 @@ const READ_SOURCE = `(selector, maxChars) => {
       const tag = el.tagName.toLowerCase();
       if (tag === 'script' || tag === 'style' || tag === 'noscript' || tag === 'template' || tag === 'svg') return;
       const anchor = tag === 'a' && el.href;
-      const style = anchor || linkStyle ? el.ownerDocument.defaultView.getComputedStyle(el) : null;
+      const style = el.ownerDocument.defaultView.getComputedStyle(el);
       // display:none 等隐藏整棵子树。visibility 可被后代覆盖，只在读文本时判断。
-      if (style && (el.hidden || style.display === 'none' || style.opacity === '0' ||
-          style.contentVisibility === 'hidden' ||
-          (style.display !== 'contents' && !el.checkVisibility({opacityProperty:true})))) return;
+      if (hidesTree(el, style)) return;
+      // 是否位于链接内与这个 URL 是否还需要记录是两件事。
+      const linked = inLink || !!anchor;
+      const childVisible = style.visibility === 'visible';
 
       // Chrome 会把 flex/grid 的直接子项计算为块级盒子。行内节点和 slot 不人为断词。
-      const block = style ? tag === 'br' || /^(block|flex|grid|flow-root|list-item|table.*)$/.test(style.display)
+      const block = linked ? tag === 'br' || /^(block|flex|grid|flow-root|list-item|table.*)$/.test(style.display)
         : blocks.indexOf(' ' + tag + ' ') >= 0;
-      if (block) { separator = style ? ' ' : '\\n'; appendLabel(' '); }
+      if (block) { separator = linked ? ' ' : '\\n'; appendLabel(' '); }
       const label = anchor && !truncated && !seen.has(el.href) && links.length < 21
         ? {text:'', clipped:false} : null;
       if (label) active.push(label);
       if (el.shadowRoot) {
-        visit(el.shadowRoot, depth + 1, style);
+        visit(el.shadowRoot, depth + 1, linked, childVisible);
       } else if (tag === 'iframe' || tag === 'frame') {
-        try { const doc = el.contentDocument; if (doc?.body) visit(doc.body, depth + 1, style); } catch (err) {}
+        try { const doc = el.contentDocument; if (childVisible && doc?.body) visit(doc.body, depth + 1, linked); } catch (err) {}
       } else {
         // flatten 会在没有分配时展开备用内容，宿主的其他子节点不再重复遍历。
         const children = tag === 'slot' && el.getRootNode().host ? el.assignedNodes({ flatten: true }) : el.childNodes;
         for (const child of children) {
           if (done()) break;
-          visit(child, depth + 1, style);
+          visit(child, depth + 1, linked, childVisible);
         }
       }
       if (label) {
@@ -91,12 +98,12 @@ const READ_SOURCE = `(selector, maxChars) => {
         const text = label.clipped ? label.text.slice(0, labelLimit - 1).trimEnd() + '…' : label.text.trimEnd();
         if (text && !seen.has(el.href) && links.length < 21) { seen.add(el.href); links.push({text, url:el.href}); }
       }
-      if (block) { separator = style ? ' ' : '\\n'; appendLabel(' '); }
-      else if (anchor && !linkStyle) separator = ' ';
+      if (block) { separator = linked ? ' ' : '\\n'; appendLabel(' '); }
+      else if (anchor && !inLink) separator = ' ';
       return;
     }
-    if (node.nodeType === 3 && (!linkStyle || linkStyle.visibility === 'visible')) {
-      addText(node.nodeValue, !!linkStyle);
+    if (node.nodeType === 3 && visible) {
+      addText(node.nodeValue, inLink);
     }
   };
   visit(root, 0);
@@ -125,6 +132,11 @@ const TYPE_SOURCE = `async (selector, value, submit) => {
   let matches;
   const owner = () => 'form' in el ? el.form : el.closest('form');
   const form = owner();
+  // 原表单仍在，事件处理器也可能改变接收地址或把 POST 改成 GET。
+  // 直接调用原型 getter，避免同名控件遮蔽 action 等属性。
+  const destination = () => ['action', 'method', 'target', 'enctype'].map(key =>
+    Object.getOwnPropertyDescriptor(HTMLFormElement.prototype, key).get.call(form));
+  const original = submit && form ? destination() : null;
   const name = el.getAttribute('name');
   if (submit && 'form' in el && !form && el.hasAttribute('form')) {
     return { ok: false, error: '字段指定的表单不存在，未请求提交' };
@@ -157,7 +169,13 @@ const TYPE_SOURCE = `async (selector, value, submit) => {
     const acceptsValue = field => field.type === kind && (field.value === expected ||
       (kind === 'color' && /^#[a-f0-9]{6}$/i.test(value) && field.value === value.toLowerCase()) ||
       (kind === 'range' && /^-?(?:\\d+|\\d*\\.\\d+)(?:e[+-]?\\d+)?$/i.test(value) && field.valueAsNumber === Number(value)));
-    matches = () => acceptsValue(el);
+    // 脚本赋值不会触发浏览器对用户键入长度的检查。按规范化后的 UTF-16 长度核对。
+    const limited = tag === 'textarea' || /^(text|search|tel|url|email|password)$/.test(kind);
+    const lengthOK = () => !limited ||
+      ((el.maxLength < 0 || expected.length <= el.maxLength) &&
+       (!submit || !expected.length || expected.length >= el.minLength));
+    if (!lengthOK()) return { ok: false, error: '输入长度不符合字段限制，未请求提交' };
+    matches = () => acceptsValue(el) && lengthOK();
     if (!acceptsValue(probe)) return rejected;
     el.focus();
     if (desc && desc.set) desc.set.call(el, value); else el.value = value;
@@ -179,6 +197,9 @@ const TYPE_SOURCE = `async (selector, value, submit) => {
   if (!accepted()) return rejected;
   const out = { ok: true, applied };
   if (submit) {
+    if (original && destination().some((v, i) => v !== original[i])) {
+      return { ok: false, error: '页面更改了表单提交地址或方式，未请求提交' };
+    }
     if (form && form.requestSubmit) { form.requestSubmit(); out.submitted = 'form'; }
     else {
       for (const type of ['keydown', 'keypress', 'keyup']) {

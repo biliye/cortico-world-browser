@@ -78,10 +78,16 @@ try {
   for (let n=0;n<50 && (!received.subtitles || !received.danmaku.length);n++) await new Promise(resolve=>setTimeout(resolve,20));
   assert.equal(received.subtitles,1);
   assert.deepEqual(received.danmaku,['local']);
-  await video.applyCookies([{name:'SESSDATA',value:'synthetic-smoke-only',domain:'.bilibili.com',path:'/',httpOnly:true,secure:true}]);
+  await video.applyCookies([
+    {name:'SESSDATA',value:'synthetic-smoke-only',domain:'.bilibili.com',path:'/',httpOnly:true,secure:true},
+    {name:'unrelated',value:'keep',domain:'.notbilibili.com',path:'/',httpOnly:true,secure:true},
+  ]);
   assert((await page.browserContext().cookies()).some(c=>c.name === 'SESSDATA'));
+  await video.stop();
+  assert(!video.connected);
   await video.clearCookies();
   assert(!(await page.browserContext().cookies()).some(c=>c.name === 'SESSDATA'));
+  assert((await page.browserContext().cookies()).some(c=>c.name === 'unrelated' && c.value === 'keep'));
   await video.stop();
   assert(browser.connected);
   assert.equal((await browser.pages()).length,count,'disconnect must not close managed or unrelated pages');

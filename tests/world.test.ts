@@ -634,6 +634,10 @@ describe('Browser World', () => {
 
       const back = await call(world, 'browser_navigate', { target: 'X1', back: true });
       expect(back.text).toContain('已后退');
+      expect(back.text).toContain('https://example.com/a');
+      const empty = await call(world, 'browser_navigate', { target: 'X1', back: true });
+      expect(empty.failed).toBe(true);
+      expect(empty.text).toContain('没有可后退的历史');
       expect(fake.controls.backs).toBe(1);
     });
 
@@ -1344,6 +1348,16 @@ function writeFindUrlFixture(root: string, profileNames: Array<[string, string]>
 }
 
 describe('find-url（包内实现）', () => {
+  it('书签和历史均按字面匹配百分号、下划线和引号', async () => {
+    writeFindUrlFixture(scratchDir, undefined, "Order_42 40% O'Neil");
+    for (const keywords of [['%'], ['_'], ["O'Neil", 'order_42'], ['40%']]) {
+      const out = await findUrl({keywords}, {ownHome:scratchDir}, 5000);
+      expect(out.output).toContain('[书签] 1 条');
+      expect(out.output).toContain('[历史] 1 条');
+      expect(out.output).not.toContain('elsewhere');
+    }
+  });
+
   it('专属 World 切换工作目录后仍查询构造时的书签和历史', async () => {
     const original = process.cwd();
     const a = join(scratchDir, 'A');

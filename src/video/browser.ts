@@ -247,8 +247,8 @@ export class VideoBrowser {
   }
 
   async clearCookies(): Promise<void> {
-    if (!this.page) return;
-    const context = this.page.browserContext();
+    // 视频页关闭或回收后，通过原来的 Browser 租用新页，先清理再访问首页。
+    const context = (await this.ensure()).browserContext();
     const cookies = (await context.cookies()).filter(c=> /(^|\.)bilibili\.com$/.test(c.domain));
     await context.deleteCookie(...cookies);
   }
@@ -282,8 +282,10 @@ export class VideoBrowser {
     const page = await this.ensure();
     return page.evaluate(async () => {
       const r = await fetch('https://api.bilibili.com/x/web-interface/nav', { credentials: 'include' });
+      if (!r.ok) throw new Error('登录核验失败 HTTP ' + r.status);
       const j = await r.json();
-      return { isLogin: j?.data?.isLogin === true, uname: j?.data?.uname };
+      if (typeof j?.data?.isLogin !== 'boolean') throw new Error('登录核验缺少登录状态');
+      return { isLogin: j.data.isLogin, uname: j.data.uname };
     }).catch(e => ({ isLogin: false, detail: String(e) }));
   }
 

@@ -33,8 +33,8 @@ class Player {
   async videoInfo(): Promise<VideoInfo> {
     return {bvid:'BV1234567890',aid:1,cid:42,title:'合并验证',owner:'测试',duration:1000,p:1,parts:[],desc:'',views:1,chapters:[]};
   }
-  async identity() { return {isLogin:this.account,uname:this.account ? '共享账号' : undefined}; }
-  async clearCookies() { this.account = false; }
+  async identity(): ReturnType<VideoPage['identity']> { return {isLogin:this.account,uname:this.account ? '共享账号' : undefined}; }
+  async clearCookies() { await this.ensure(); this.account = false; }
   async applyCookies() { this.account = true; }
   async setWebFullscreen() {}
   time() { return this.position + (this.paused ? 0 : (Date.now()-this.startedAt)/1000); }
@@ -219,6 +219,34 @@ describe('Browser Bilibili session', () => {
     const state = await panel('auth','state');
     expect(state).toMatchObject({isLogin:false,uname:null});
     expect(player.account).toBe(false);
+  });
+
+  it.each(['close','reclaim'])('视频页断开后仍清理登录并复核 (%s)', async reason => {
+    await panel('auth','refresh');
+    if (reason === 'close') await panel('player','browser-close');
+    else await session.mutateTarget('video-1', async () => {});
+    expect(player.connected).toBe(false);
+    await panel('auth','cancel');
+    expect(player.connected).toBe(false);
+    expect(player.account).toBe(true);
+    const clear = vi.spyOn(player, 'clearCookies');
+    expect(await panel('auth','logout')).toEqual({ok:true});
+    expect(clear).toHaveBeenCalledOnce();
+    expect(await panel('auth','state')).toMatchObject({verified:true,isLogin:false});
+    expect(await panel('auth','refresh')).toMatchObject({isLogin:false});
+  });
+
+  it('连接失败、仍有登录态或无法核验时不能确认登出', async () => {
+    await panel('auth','refresh');
+    await panel('player','browser-close');
+    vi.spyOn(player,'ensure').mockRejectedValueOnce(new Error('offline'));
+    await expect(panel('auth','logout')).rejects.toThrow(/未确认.*offline/);
+    expect(player.account).toBe(true);
+    vi.spyOn(player,'clearCookies').mockResolvedValueOnce(undefined);
+    await expect(panel('auth','logout')).rejects.toThrow(/仍处于登录/);
+    vi.spyOn(player,'identity').mockResolvedValueOnce({isLogin:false,detail:'offline'});
+    await expect(panel('auth','logout')).rejects.toThrow(/未确认/);
+    expect(await panel('auth','state')).toMatchObject({verified:false});
   });
 
   it('drops in-flight capture and deferred work after stop', async () => {

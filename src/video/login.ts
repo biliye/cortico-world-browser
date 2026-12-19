@@ -77,7 +77,7 @@ export function cookiesFromConfirmUrl(url: string): StoredCookie[] {
 }
 
 export interface QrLoginOptions {
-  onAuthorized?: (cookies: StoredCookie[]) => Promise<void>;
+  onAuthorized?: (cookies: StoredCookie[], current: () => boolean) => Promise<void>;
   jar: CookieJar;
   onChange?: (state: QrState) => void;
   fetchImpl?: typeof fetch;
@@ -121,9 +121,8 @@ export class QrLogin {
     return this.state;
   }
 
-  logout(): void {
+  cancel(): void {
     this.stopPolling();
-    this.opts.jar.clear();
     this.set({ status: 'none' });
   }
 
@@ -156,7 +155,7 @@ export class QrLogin {
         if (!cookies.some((c) => c.name === 'SESSDATA')) throw new Error('确认成功但响应里没有 SESSDATA');
         const kept = this.opts.jar.load().filter((c) => !cookies.some((n) => n.name === c.name));
         this.opts.jar.save([...kept, ...cookies]);
-        await this.opts.onAuthorized?.(this.opts.jar.load());
+        await this.opts.onAuthorized?.(this.opts.jar.load(), () => revision === this.revision);
         this.opts.jar.clear();
         if (revision !== this.revision) return;
         this.set({ status: 'authorized' });
