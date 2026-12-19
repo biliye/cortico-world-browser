@@ -22,6 +22,10 @@ const built = await build({
       ui:createWebUi({memo, signal:controller.signal, overlayHost:document.body}),
       own:item => {fixture.owned.push(item);return item;},
       interval:fn => {fixture.reload=fn; return {dispose(){}};},
+      invokeBinary:async () => {
+        if(fixture.delay) await new Promise(resolve => {fixture.release=resolve;});
+        return new Blob(['<svg xmlns="http://www.w3.org/2000/svg"/>'], {type:'image/svg+xml'});
+      },
       invoke:async method => {
         if(method==='state') return structuredClone(fixture.state);
         fixture.calls.push(method);
@@ -38,9 +42,9 @@ const built = await build({
     };
     fixture.unmount=()=>{controller.abort();fixture.owned.forEach(item=>item.dispose());};
     bundle.panels.player.mount(ctx);
-    fixture.mountAuth = () => {
+    fixture.mountAuth = (overrides={}) => {
       ctx.root.replaceChildren();
-      const state = {status:'pending',startedAt:'fixture',isLogin:false,verified:false};
+      const state = fixture.auth = {status:'pending',startedAt:'fixture',isLogin:false,verified:false,...overrides};
       fixture.authCalls = [];
       bundle.panels.auth.mount({...ctx,
         invokeBinary:async () => new Blob(['<svg xmlns="http://www.w3.org/2000/svg"/>'], {type:'image/svg+xml'}),
@@ -105,6 +109,43 @@ try {
   await page.evaluate(() => {window.fixture.state.canPresent=false;window.fixture.reload();});
   await page.waitForFunction(() => document.querySelector('input[type=checkbox]').disabled);
   assert.equal(await showDisabled(), true);
+  stage = 'discard cleared and late video montages';
+  await page.evaluate(() => {
+    window.fixture.state.lastMontageAt='2026-12-19T10:00:00Z';
+    window.fixture.reload();
+  });
+  await page.waitForSelector('img:not([hidden])');
+  const old = await page.$eval('img', img => img.src);
+  await page.evaluate(() => {
+    window.fixture.state.lastMontageAt=null;
+    window.fixture.reload();
+  });
+  await page.waitForSelector('img[hidden]:not([src])');
+  assert.equal(await page.evaluate(url => fetch(url).then(()=>true,()=>false), old), false);
+  await page.evaluate(() => {
+    window.fixture.delay=true;
+    window.fixture.state.lastMontageAt='2026-12-19T10:00:00Z';
+    window.fixture.reload();
+  });
+  await page.waitForFunction(() => !!window.fixture.release);
+  await clickText('关闭 B 站页面');
+  await page.waitForFunction(() => document.body.innerText.includes('未启动'));
+  await page.evaluate(() => window.fixture.release());
+  assert.equal(await page.$eval('img', img => img.hidden && !img.hasAttribute('src')),true);
+  stage = 'show verified identity independently of QR status';
+  await page.evaluate(() => window.fixture.mountAuth({status:'authorized',verified:true}));
+  await page.waitForFunction(() => document.body.innerText.includes('未登录'));
+  assert.doesNotMatch(await page.evaluate(() => document.body.innerText), /已登录|登出/);
+  await page.evaluate(() => window.fixture.mountAuth({status:'authorized',verified:false}));
+  await page.waitForFunction(() => document.body.innerText.includes('尚未核验'));
+  await page.evaluate(() => window.fixture.mountAuth({status:'applying'}));
+  await page.waitForFunction(() => document.body.innerText.includes('正在写入'));
+  assert.doesNotMatch(await page.evaluate(() => document.body.innerText), /取消扫码|重新扫码|生成二维码/);
+  await page.evaluate(() => {
+    Object.assign(window.fixture.auth,{status:'authorized',verified:true,isLogin:true});
+    window.fixture.reload();
+  });
+  await page.waitForFunction(() => document.body.innerText.includes('已登录'));
   stage = 'cancel QR sign-in separately from profile logout';
   await page.evaluate(() => window.fixture.mountAuth());
   await page.waitForSelector('img[alt="登录二维码"]');

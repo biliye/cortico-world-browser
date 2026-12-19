@@ -96,6 +96,82 @@ beforeEach(async () => {
 afterEach(async () => { await session.stop(); vi.useRealTimers(); });
 
 describe('Browser Bilibili session', () => {
+  const scan = async () => {
+    const qr = (session as unknown as {qr: {f: typeof fetch}}).qr;
+    qr.f = async input => String(input).includes('generate')
+      ? Response.json({code:0,data:{url:'https://example.test/qr',qrcode_key:'synthetic'}})
+      : Response.json({data:{code:0,url:'https://example.test/confirm?SESSDATA=synthetic'}});
+    await panel('auth','start');
+  };
+
+  it('无上一项保留视频保护和暂停能力，成功换页后解除绑定', async () => {
+    await watching();
+    expect(await session.navigateTarget('video-1',async () => false)).toBe(false);
+    expect(session.protects('video-1')).toBe(true);
+    expect((await call('pause')).failed).toBeFalsy();
+    expect(player.paused).toBe(true);
+    expect(await session.navigateTarget('video-1',async () => true)).toBe(true);
+    expect(session.targetId).toBeNull();
+  });
+
+  it('导航失败时按主帧是否已经换页决定解绑', async () => {
+    await watching();
+    await expect(session.navigateTarget('video-1', async () => { throw new Error('cancel'); })).rejects.toThrow('cancel');
+    expect(session.protects('video-1')).toBe(true);
+    await expect(session.navigateTarget('video-1', async () => {
+      player.opts.onNavigated('https://example.org',false);
+      throw new Error('timeout');
+    })).rejects.toThrow('timeout');
+    expect(session.targetId).toBeNull();
+  });
+
+  it('扫码后的登录状态以最近一次身份核验为准', async () => {
+    player.account = false;
+    vi.spyOn(player,'applyCookies').mockResolvedValueOnce(undefined);
+    await scan();
+    await vi.advanceTimersByTimeAsync(2000);
+    expect(await panel('auth','state')).toMatchObject({status:'none',isLogin:false,verified:true});
+    await scan();
+    await vi.advanceTimersByTimeAsync(2000);
+    expect(await panel('auth','state')).toMatchObject({status:'authorized',isLogin:true,verified:true});
+    player.account = false;
+    await panel('auth','refresh');
+    expect(await panel('auth','state')).toMatchObject({status:'none',isLogin:false,verified:true});
+    vi.spyOn(player,'identity').mockResolvedValueOnce({isLogin:false,detail:'offline'});
+    await scan();
+    await vi.advanceTimersByTimeAsync(2000);
+    expect(await panel('auth','state')).toMatchObject({status:'none',isLogin:false,verified:false,detail:'offline'});
+  });
+
+  it('扫码写入中拒绝取消和重复扫码，随后完成核验', async () => {
+    let release!: () => void;
+    const gate = new Promise<void>(resolve => {release=resolve;});
+    const write = vi.spyOn(player,'applyCookies').mockImplementation(async () => {await gate; player.account=true;});
+    player.account = false;
+    await scan();
+    await vi.advanceTimersByTimeAsync(2000);
+    try {
+      expect(write).toHaveBeenCalledOnce();
+      expect(await panel('auth','state')).toMatchObject({status:'applying',verified:false});
+      await expect(panel('auth','cancel')).rejects.toThrow('无法取消');
+      await expect(panel('auth','start')).rejects.toThrow('重新扫码');
+    } finally { release(); }
+    await vi.advanceTimersByTimeAsync(0);
+    expect(await panel('auth','state')).toMatchObject({verified:true,isLogin:true});
+    expect(write).toHaveBeenCalledOnce();
+  });
+
+  it('停止后重新启动不会展示或轮询旧码', async () => {
+    const write = vi.spyOn(player,'applyCookies');
+    await scan();
+    await session.stop();
+    await session.start(host);
+    expect(await panel('auth','state')).toMatchObject({status:'none',startedAt:null});
+    await expect(panel('auth','qr')).rejects.toThrow('没有待扫');
+    await vi.advanceTimersByTimeAsync(4000);
+    expect(write).not.toHaveBeenCalled();
+  });
+
   it('keeps automatic display off by default while manual display remains available', async () => {
     await watching();
     expect(present).not.toHaveBeenCalled();

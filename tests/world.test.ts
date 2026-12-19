@@ -1008,14 +1008,14 @@ describe('她自己的浏览器实例', () => {
     const fake = await makeFake();
     const world = ownWorld(fake, { bringToFront: false });
     const internals = world as unknown as {
-      show: (target: string) => Promise<unknown>;
+      show: (target: string, signal?: AbortSignal) => Promise<unknown>;
       video: { opts: { present: (target: string, by: 'operator' | 'bot') => Promise<string> } };
     };
     const show = vi.spyOn(internals, 'show').mockResolvedValue({ visibility: 'visible', raise: { ok: false, reason: 'fixture' } });
     await expect(internals.video.opts.present('T1', 'bot')).rejects.toThrow('不想被打断');
     expect(show).not.toHaveBeenCalled();
     expect(await internals.video.opts.present('T1', 'operator')).toContain('已把 T1 搬到操作员眼前');
-    expect(show).toHaveBeenCalledWith('T1');
+    expect(show).toHaveBeenCalledWith('T1', undefined);
   });
 
   it('开页不再自动弹到他眼前：专属实例下 open 不碰窗口位置/激活', async () => {
@@ -1094,6 +1094,99 @@ describe('她自己的浏览器实例', () => {
       await sleep(10);
       expect(fake.controls.closed).toContain(released);
     } finally { lease.mockRestore(); }
+  });
+});
+
+describe('取消与同页并发', () => {
+  it.each([
+    ['type', 'Fetch.enable', 'Runtime.evaluate'],
+    ['js', 'Fetch.enable', 'Runtime.evaluate'],
+    ['scroll', 'Fetch.enable', 'Runtime.evaluate'],
+    ['navigate', 'Fetch.enable', 'Page.navigate'],
+    ['click', 'Runtime.evaluate', 'Input.dispatchMouseEvent'],
+    ['upload', 'Runtime.callFunctionOn', 'DOM.setFileInputFiles'],
+    ['open', 'Target.createTarget', 'Page.navigate'],
+  ])('%s 在 %s 后取消，不发出 %s', async (name, stopAt, forbidden) => {
+    const fake = await makeFake();
+    fake.controls.pages = [{targetId:'X', title:'fixture', url:'about:blank'}];
+    const world = await borrowedWorld(fake);
+    await world.start(new FakeHost());
+    const ctrl = new AbortController();
+    fake.controls.onCommand = method => { if (method === stopAt) ctrl.abort(); };
+    const result = await call(world, 'browser_' + name, {
+      target:'X',selector:'#ok',value:'sample',expression:'1',submit:true,native:true,
+      url:'example.org',files:[resolve('package.json')],
+    }, ctrl.signal);
+    expect(ctrl.signal.aborted).toBe(true);
+    expect(result.failed).toBe(true);
+    expect(result.text).toContain('取消');
+    expect(fake.controls.methods).not.toContain(forbidden);
+    expect(fake.controls.closed).toEqual(name === 'open' ? ['T1'] : []);
+    if (name === 'upload') expect(fake.controls.methods.filter(m => m === 'Runtime.releaseObject')).toHaveLength(2);
+  });
+
+  it('按下后取消仍释放鼠标，已取消的关闭调用不再操作页面', async () => {
+    const fake = await makeFake();
+    fake.controls.evalReply = () => PAGE_DUMP;
+    const world = await borrowedWorld(fake);
+    await world.start(new FakeHost());
+    await call(world, 'browser_open', {url:'example.org'});
+    const ctrl = new AbortController();
+    const mouse: unknown[] = [];
+    fake.controls.onCommand = (method, params) => {
+      if (method !== 'Input.dispatchMouseEvent') return;
+      mouse.push(params.type);
+      ctrl.abort();
+    };
+    const clicked = await call(world, 'browser_click', {target:'T1',selector:'button',native:true}, ctrl.signal);
+    expect(mouse).toEqual(['mousePressed','mouseReleased']);
+    expect(clicked.text).toContain('可能已生效');
+    expect((await call(world,'browser_close',{target:'T1'},ctrl.signal)).failed).toBe(true);
+    expect(fake.controls.closed).toEqual([]);
+  });
+
+  it('首次并发访问只初始化一个会话，失败后能重试', async () => {
+    const fake = await makeFake();
+    const world = await borrowedWorld(fake);
+    await world.start(new FakeHost());
+    const shots = () => Promise.all(Array.from({length:8}, () => call(world,'browser_shot',{target:'X'})));
+    expect((await shots()).every(out => out.failed)).toBe(true);
+    fake.controls.pages = [{targetId:'X', title:'fixture', url:'about:blank'}];
+    expect((await shots()).every(out => !out.failed)).toBe(true);
+    expect(fake.controls.methods.filter(m => m === 'Target.attachToTarget')).toHaveLength(2);
+    expect(fake.controls.guards).toBe(1);
+  });
+
+  it('慢导航和同页请求全部退出后才开始计算闲置时间', async () => {
+    const fake = await makeFake();
+    fake.controls.evalReply = () => PAGE_DUMP;
+    const world = await borrowedWorld(fake,{tabIdleMinutes:1});
+    await world.start(new FakeHost());
+    const engine = (world as unknown as {engine:CdpEngine}).engine;
+    const navigate = engine.navigate.bind(engine);
+    let release!: () => void;
+    const wait = new Promise<void>(resolve => {release=resolve;});
+    const gate = vi.spyOn(engine,'navigate').mockImplementationOnce(async (...args) => {
+      await wait;
+      await navigate(...args);
+    });
+    const now = Date.now();
+    const clock = vi.spyOn(Date,'now').mockReturnValue(now);
+    try {
+      const opened = call(world,'browser_open',{url:'example.org'});
+      await vi.waitFor(() => expect(gate).toHaveBeenCalled());
+      await call(world,'browser_shot',{target:'T1'});
+      clock.mockReturnValue(now + 61_000);
+      await call(world,'browser_tabs');
+      expect(fake.controls.closed).toEqual([]);
+      release();
+      expect((await opened).failed).toBeFalsy();
+      await call(world,'browser_tabs');
+      expect(fake.controls.closed).toEqual([]);
+      clock.mockReturnValue(now + 122_000);
+      await call(world,'browser_tabs');
+      await vi.waitFor(() => expect(fake.controls.closed).toEqual(['T1']));
+    } finally { release(); clock.mockRestore(); gate.mockRestore(); }
   });
 });
 

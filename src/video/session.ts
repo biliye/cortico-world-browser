@@ -79,6 +79,7 @@ export class BilibiliSession {
   private lastMontage: { jpeg: Buffer; at: string; cells: number } | null = null;
   private sceneCount = 0;
   private generation = 0;
+  private navigation: { moved: boolean } | null = null;
   private active = false;
   private tail: Promise<unknown> = Promise.resolve();
   private busy = 0;
@@ -98,11 +99,36 @@ export class BilibiliSession {
     return result;
   }
 
-  async mutateTarget<T>(target: string, action: () => Promise<T>): Promise<T> {
+  private async detach(): Promise<void> {
+    this.stopObserving();
+    this.resetVideo();
+    await this.browser.stop();
+    this.mode = 'idle';
+  }
+
+  /** 导航期间暂停采样并串行化视频操作。没有历史项时，保留原来的播放器和观察。 */
+  async navigateTarget(target: string, action: () => Promise<boolean>): Promise<boolean> {
     if (target !== this.targetId) return action();
     return this.exclusive(async () => {
-      this.stopObserving(); this.resetVideo();
-      await this.browser.stop(); this.mode = 'idle';
+      if (target !== this.targetId) return action();
+      const navigation = { moved: false };
+      this.navigation = navigation;
+      try {
+        const moved = await action();
+        if (moved) navigation.moved = true;
+        return moved;
+      } finally {
+        this.navigation = null;
+        if (navigation.moved && target === this.targetId) await this.detach();
+      }
+    });
+  }
+
+  async mutateTarget<T>(target: string, action: () => Promise<T>, signal?: AbortSignal): Promise<T> {
+    if (target !== this.targetId) return action();
+    return this.exclusive(async () => {
+      signal?.throwIfAborted();
+      if (target === this.targetId) await this.detach();
       return action();
     });
   }
@@ -124,16 +150,20 @@ export class BilibiliSession {
   constructor(private readonly opts: BilibiliSessionOptions) {
     this.cfg = opts.cfg;
     this.jar = new CookieJar();
-    this.qr = new QrLogin({ jar: this.jar, onAuthorized: (cookies, current) => this.exclusive(async () => {
+    this.qr = new QrLogin({ jar: this.jar, onAuthorized: (cookies, current, beginApply) => this.exclusive(async () => {
       // 授权回调排队期间，操作员可能已取消扫码或登出。
       if (!current()) return;
       await this.openBrowser('bot');
-      await this.leaveWatching();
       if (!current()) return;
+      await this.leaveWatching();
+      if (!beginApply()) return;
+      this.identity = { isLogin: false };
+      this.identityVerified = false;
       await this.browser.applyCookies(cookies);
       await this.navigate(HOME_URL);
       this.mode = 'browsing';
       await this.refreshIdentity();
+      return this.identityVerified && this.identity.isLogin;
     }) });
     this.browser = (opts.createBrowser ?? ((o) => new VideoBrowser(o)))({
       cfg: opts.cfg,
@@ -216,10 +246,13 @@ export class BilibiliSession {
     if (this.browser.connected) await this.browser.pause().catch(() => {});
     await this.browser.stop();
     this.mode = 'idle';
+    this.identity = { isLogin: false };
+    this.identityVerified = false;
     this.host = null;
   }
 
   private async refreshIdentity(): Promise<void> {
+    this.identityVerified = false;
     this.identity = this.browser.connected ? await this.browser.identity() : { isLogin: false };
     this.identityVerified = this.browser.connected && !this.identity.detail;
   }
@@ -234,6 +267,14 @@ export class BilibiliSession {
   /* ---------- state changes ---------- */
 
   private onNavigated(url: string, byWorld: boolean): void {
+    // 主帧可能已换页，但后续等待加载被取消或超时。此时旧观察也必须失效。
+    if (this.navigation) {
+      this.navigation.moved = true;
+      this.stopObserving();
+      this.resetVideo();
+      this.mode = 'browsing';
+      return;
+    }
     // the video page rewrites its own URL (tracking query, part) after load; only another video
     // or a non-video page drops what was loaded for this one
     const bvid = url.match(/\/video\/(BV[0-9A-Za-z]{10})/)?.[1] ?? null;
@@ -509,8 +550,9 @@ export class BilibiliSession {
     };
     return VIDEO_TOOL_DECLS.map((decl) => ({
       ...decl,
-      handler: async (args: Args) => this.exclusive(async () => {
+      handler: async (args: Args, ctx) => this.exclusive(async () => {
         try {
+          ctx.signal?.throwIfAborted();
           // open and search bring the window up themselves; the rest work on a page that is already there
           if (this.mode === 'idle' && !['browser_video_attach', 'browser_video_open', 'browser_video_search'].includes(decl.name)) {
             return { text: `[${decl.name} 没执行] 浏览器窗口没开;先 browser_video_attach,或直接 browser_video_open / browser_video_search。`, failed: true };
@@ -745,7 +787,7 @@ export class BilibiliSession {
 
   envPromptVars(): Record<string, string> {
     return {
-      'bilibiliVideo.identity': this.identity.isLogin ? `已登录,账号「${this.identity.uname ?? ''}」` : this.identityVerified ? '未登录' : '尚未核验登录，可在 Browser 的 B 站授权面板核验',
+      'bilibiliVideo.identity': !this.identityVerified ? '尚未核验登录，可在 Browser 的 B 站授权面板核验' : this.identity.isLogin ? `已登录,账号「${this.identity.uname ?? ''}」` : '未登录',
       'bilibiliVideo.state': this.stateLine(),
       'bilibiliVideo.intervalSec': String(this.cfg.observe.minIntervalSec),
       'bilibiliVideo.stallSec': String(this.cfg.playback.stallSec),
@@ -755,11 +797,14 @@ export class BilibiliSession {
   webUi(language: Language = 'zh'): WorldWebUiDecl {
     const en = language === 'en';
     const auth = this.qr.current;
+    const loggedIn = this.identityVerified && this.identity.isLogin;
+    const signingIn = ['pending','scanned','applying'].includes(auth.status);
+    const hint = this.identityVerified ? (en ? 'not signed in' : '未登录') : (en ? 'not verified' : '尚未核验');
     const modeText: Record<Mode, string> = { idle: en ? 'idle' : '未启动', browsing: en ? 'browsing' : '逛页面', watching: en ? 'watching' : '观看中', paused: en ? 'paused' : '已暂停' };
     return {
       label: en ? 'Bilibili video' : 'B 站视频',
       lamps: [
-        { label: en ? 'Sign-in' : '登录', state: this.identity.isLogin ? 'online' : auth.status === 'pending' || auth.status === 'scanned' ? 'loading' : 'offline', hint: this.identity.isLogin ? this.identity.uname : auth.detail ?? (en ? 'not signed in' : '未登录') },
+        { label: en ? 'Sign-in' : '登录', state: loggedIn ? 'online' : signingIn ? 'loading' : 'offline', hint: loggedIn ? this.identity.uname : auth.detail ?? this.identity.detail ?? hint },
         { label: en ? 'Browser' : '浏览器', state: this.browser.connected ? 'online' : this.startError ? 'error' : 'offline', hint: this.startError ?? (this.browser.connected ? this.browser.url() : en ? 'closed; open it from the playback panel' : '没开;在「播放状态」面板里打开') },
         { label: en ? 'Playback' : '播放', state: this.mode === 'watching' ? 'online' : 'offline', hint: this.stateLine() },
       ],
@@ -781,7 +826,9 @@ export class BilibiliSession {
     if (panel === 'auth') {
       if (method === 'state') {
         const s = this.qr.current;
-        return { status: s.status, detail: s.detail ?? this.identity.detail ?? null, verified: this.identityVerified, startedAt: s.startedAt ?? null, uname: this.identity.uname ?? null, isLogin: this.identity.isLogin, expiresAt: null };
+        const isLogin = this.identityVerified && this.identity.isLogin;
+        const status = s.status === 'authorized' && !isLogin ? 'none' : s.status;
+        return { status, detail: s.detail ?? this.identity.detail ?? null, verified: this.identityVerified, startedAt: s.startedAt ?? null, uname: isLogin ? this.identity.uname ?? null : null, isLogin, expiresAt: null };
       }
       if (method === 'start') { await this.qr.start(); return { ok: true }; }
       if (method === 'cancel') { this.qr.cancel(); return { ok: true }; }
@@ -800,7 +847,12 @@ export class BilibiliSession {
         if (this.identity.isLogin) throw new BrowserRefusal('B 站登出未完成，核验时仍处于登录状态。');
         return {ok: true};
       });
-      if (method === 'refresh') return this.exclusive(async () => { await this.openBrowser('bot'); await this.refreshIdentity(); return { isLogin: this.identity.isLogin, uname: this.identity.uname ?? null }; });
+      if (method === 'refresh') return this.exclusive(async () => {
+        this.identityVerified = false;
+        if (!this.browser.connected || this.mode === 'idle') await this.openBrowser('bot');
+        else await this.refreshIdentity();
+        return { isLogin: this.identityVerified && this.identity.isLogin, uname: this.identity.uname ?? null };
+      });
       if (method === 'qr') {
         const text = this.qr.current.qrText;
         if (!text) throw new Error('没有待扫的二维码');

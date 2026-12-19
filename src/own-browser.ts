@@ -538,8 +538,9 @@ async function visibilityOf(call: CdpCall, targetId: string): Promise<string> {
  *
  * 配合启动参数里的 `--window-position=-32000,-32000`，这个窗口连"盖到他屏幕上"都没有。
  */
-export async function createWindow(cdpPort: number | string, url: string, timeoutMs = 5000): Promise<{ targetId: string }> {
+export async function createWindow(cdpPort: number | string, url: string, timeoutMs = 5000, signal?: AbortSignal): Promise<{ targetId: string }> {
   return withCdp(cdpPort, timeoutMs, async (call) => {
+    signal?.throwIfAborted();
     const created = (await call('Target.createTarget', { url, newWindow: true, background: true })) as {
       targetId?: unknown;
     };
@@ -606,15 +607,18 @@ export async function showTarget(
   cdpPort: number | string,
   targetId: string,
   timeoutMs = 5000,
+  signal?: AbortSignal,
 ): Promise<{ visibility: string; raise: RaiseResult }> {
   const placed = await withCdp(cdpPort, timeoutMs, async (call) => {
     const win = (await call('Browser.getWindowForTarget', { targetId })) as { windowId?: unknown };
     const windowId = typeof win.windowId === 'number' ? win.windowId : 0;
     if (windowId === 0) throw new Error('拿不到这个页面的窗口号');
+    signal?.throwIfAborted();
     await call('Browser.setWindowBounds', {
       windowId,
       bounds: { left: SHOW_LEFT, top: SHOW_TOP, windowState: 'normal' },
     });
+    signal?.throwIfAborted();
     await call('Target.activateTarget', { targetId });
     const visibility = await visibilityOf(call, targetId);
 
@@ -642,6 +646,7 @@ export async function showTarget(
 
   // 抬窗口那一步在 CDP 连接之外做：它要开一个 PowerShell，慢一点、失败一点，都不该把
   // 这次调用判成失败（窗口已经搬回来了，只是可能还被别的程序压着）。
+  signal?.throwIfAborted();
   const raise = await raiseBrowserWindow({ pid: placed.pid, titleLike: placed.title, expect: placed.expect });
   return { visibility: placed.visibility, raise };
 }

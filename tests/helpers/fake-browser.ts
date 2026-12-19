@@ -48,6 +48,7 @@ export interface FakeBrowserControls {
   versionBrowser: string;
   profile: string;
   methods: string[];
+  onCommand?: (method: string, params: Record<string, unknown>) => void;
   // ——— 记录 ———
   /** 非窗口的建页请求收到的 URL（我们只该发 `about:blank`：建页与导航是两步）。 */
   createBodies: string[];
@@ -122,6 +123,7 @@ export async function fakeBrowser(): Promise<FakeBrowser> {
     const method = msg.method ?? '';
     const params = msg.params ?? {};
     controls.methods.push(method);
+    controls.onCommand?.(method, params);
     switch (method) {
       case 'Browser.getBrowserCommandLine':
         return { result: { arguments: controls.profile ? ['--user-data-dir=' + controls.profile] : [] } };

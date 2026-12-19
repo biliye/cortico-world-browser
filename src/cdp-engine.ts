@@ -88,6 +88,7 @@ export class CdpEngine {
   private readonly pending = new Map<number, { resolve: (msg: CdpResponse) => void; reject: (err: Error) => void; timer: NodeJS.Timeout }>();
   /** targetId → 扁平会话 id。 */
   private readonly sessions = new Map<string, string>();
+  private readonly attaching = new Map<string, Promise<string>>();
   /** 已启用端口拦截的会话，避免重复启用。 */
   private readonly guardedSessions = new Set<string>();
   /** stop() 只关本引擎创建的后台 tab。闲置回收由 World 统一负责。 */
@@ -248,12 +249,6 @@ export class CdpEngine {
         return;
       }
       if (process.env.CDP_DEBUG) console.error(`[cdp<<] id=${msg.id ?? '-'} method=${msg.method ?? '-'} len=${String(ev.data).length}`);
-      if (msg.method === 'Target.attachedToTarget' && msg.params) {
-        const targetId = msg.params.targetInfo?.targetId;
-        if (typeof msg.params.sessionId === 'string' && typeof targetId === 'string') {
-          this.sessions.set(targetId, msg.params.sessionId);
-        }
-      }
       if (msg.method === 'Target.detachedFromTarget' && typeof msg.params?.sessionId === 'string') {
         const detached = msg.params.sessionId;
         this.guardedSessions.delete(detached);
@@ -294,6 +289,7 @@ export class CdpEngine {
     this.pending.clear();
     this.ws = null;
     this.sessions.clear();
+    this.attaching.clear();
     this.guardedSessions.clear();
     // 掉线后页面可能仍在，重连后继续按原归属回收，stop 才清空。
     this.discovery = null;
@@ -340,8 +336,19 @@ export class CdpEngine {
 
   /** 拿到一个 target 的扁平会话；顺手把端口防探测装上。 */
   private async session(targetId: string, timeoutMs: number): Promise<string> {
+    // 同一页共享整个初始化过程，包括 Fetch.enable。取消一个调用不影响其他等待者。
+    const pending = this.attaching.get(targetId);
+    if (pending) return pending;
     const known = this.sessions.get(targetId);
     if (known) return known;
+    const task = this.attach(targetId, timeoutMs);
+    this.attaching.set(targetId, task);
+    try { return await task; }
+    finally { if (this.attaching.get(targetId) === task) this.attaching.delete(targetId); }
+  }
+
+  private async attach(targetId: string, timeoutMs: number): Promise<string> {
+    const ws = this.ws;
     let result: { sessionId?: unknown };
     try {
       result = await this.send('Target.attachToTarget', { targetId, flatten: true }, undefined, timeoutMs);
@@ -355,8 +362,13 @@ export class CdpEngine {
     }
     const sessionId = typeof result.sessionId === 'string' ? result.sessionId : '';
     if (!sessionId) throw new EngineError('attach 失败: 没有回 sessionId', 500);
+    if (ws !== this.ws || !this.attaching.has(targetId)) throw new EngineError('页面连接已断开', 500);
     this.sessions.set(targetId, sessionId);
     await this.enablePortGuard(sessionId);
+    if (ws !== this.ws || this.sessions.get(targetId) !== sessionId) {
+      this.guardedSessions.delete(sessionId);
+      throw new EngineError('页面连接已断开', 500);
+    }
     return sessionId;
   }
 
@@ -410,6 +422,7 @@ export class CdpEngine {
     await closing;
     this.ws = null;
     this.sessions.clear();
+    this.attaching.clear();
     this.guardedSessions.clear();
     this.discovery = null;
   }
@@ -444,8 +457,11 @@ export class CdpEngine {
    * 调用方（world.ts）拆成「建页 → 导航」两步、拿到 id 先认下来，防孤儿页面——这条契约从
    * proxy 时代原样保留。这里只负责建页与登记。
    */
-  async openBlank(timeoutMs: number): Promise<string> {
+  async openBlank(timeoutMs: number, signal?: AbortSignal): Promise<string> {
+    signal?.throwIfAborted();
     await this.ensureConnected(timeoutMs);
+    // 发出后必须等到 targetId，取消时调用者才能回收本次创建的空白页。
+    signal?.throwIfAborted();
     const result = await this.send('Target.createTarget', { url: 'about:blank', background: true }, undefined, timeoutMs);
     const targetId = typeof result.targetId === 'string' ? result.targetId : '';
     if (!targetId) throw new EngineError('建页面没拿到 targetId', 500);
@@ -481,7 +497,9 @@ export class CdpEngine {
    * 与上游 `/eval` 的回执形状一致。
    */
   async evaluate(target: string, expression: string, timeoutMs: number, signal?: AbortSignal): Promise<EvalResult> {
+    signal?.throwIfAborted();
     const sessionId = await this.session(target, timeoutMs);
+    signal?.throwIfAborted();
     let result: CdpResult;
     try {
       result = await this.send(
@@ -513,8 +531,10 @@ export class CdpEngine {
     return { ok: true, value: payload };
   }
 
-  async click(target: string, selector: string, native: boolean, timeoutMs: number): Promise<{ tag: string; text: string }> {
+  async click(target: string, selector: string, native: boolean, timeoutMs: number, signal?: AbortSignal): Promise<{ tag: string; text: string }> {
+    signal?.throwIfAborted();
     const sessionId = await this.session(target, timeoutMs);
+    signal?.throwIfAborted();
     if (!native) {
       // JS 层面点击：简单快速，覆盖大多数场景。
       const selectorJson = JSON.stringify(selector);
@@ -589,6 +609,8 @@ export class CdpEngine {
     if (!coord || coord.error || typeof coord.x !== 'number' || typeof coord.y !== 'number') {
       throw new EngineError(typeof coord?.error === 'string' ? coord.error : '量不出元素的位置', 400);
     }
+    signal?.throwIfAborted();
+    // 按下后必须配对释放，不能因为调用中途取消留下按住的鼠标。
     await this.send('Input.dispatchMouseEvent', { type: 'mousePressed', x: coord.x, y: coord.y, button: 'left', clickCount: 1 }, sessionId, timeoutMs);
     await this.send('Input.dispatchMouseEvent', { type: 'mouseReleased', x: coord.x, y: coord.y, button: 'left', clickCount: 1 }, sessionId, timeoutMs);
     return {
@@ -597,8 +619,10 @@ export class CdpEngine {
     };
   }
 
-  async setFiles(target: string, selector: string, files: readonly string[], timeoutMs: number): Promise<number> {
+  async setFiles(target: string, selector: string, files: readonly string[], timeoutMs: number, signal?: AbortSignal): Promise<number> {
+    signal?.throwIfAborted();
     const sessionId = await this.session(target, timeoutMs);
+    signal?.throwIfAborted();
     await this.send('DOM.enable', {}, sessionId, timeoutMs);
     const doc = await this.send('DOM.getDocument', {}, sessionId, timeoutMs);
     const root = (doc.root as { nodeId?: unknown } | undefined)?.nodeId;
@@ -610,6 +634,7 @@ export class CdpEngine {
     }
     const expected: Array<{ name: string; size: number }> = [];
     for (const file of files) {
+      signal?.throwIfAborted();
       try {
         const info = isAbsolute(file) ? await stat(file) : null;
         if (!info?.isFile()) throw new Error('invalid file');
@@ -620,11 +645,13 @@ export class CdpEngine {
       }
     }
     // 前后均检查同一个 DOM 对象，避免重新查选择器时读到替换后的控件。
+    signal?.throwIfAborted();
     const resolved = await this.send('DOM.resolveNode', { nodeId }, sessionId, timeoutMs);
     const objectId = (resolved.object as { objectId?: string } | undefined)?.objectId;
     if (!objectId) throw new EngineError('无法核验上传控件', 400);
     let checkId: string | undefined;
     try {
+      signal?.throwIfAborted();
       // 用页内闭包保留原表单对象，能识别相同 id 的替换表单，也不在 DOM 上写标记。
       const check = await this.send('Runtime.callFunctionOn', {
         objectId,
@@ -646,9 +673,11 @@ export class CdpEngine {
         }, sessionId, timeoutMs);
         return reply.result?.value as { disabled: boolean; multiple: boolean; detached: boolean; files: typeof expected } | null;
       };
+      signal?.throwIfAborted();
       const field = await inspect();
       if (!field || field.disabled) throw new EngineError('目标不是可用的文件上传控件', 400);
       if (files.length > 1 && !field.multiple) throw new EngineError('此控件只允许上传一个文件，未挂载任何文件', 400);
+      signal?.throwIfAborted();
       await this.send('DOM.setFileInputFiles', { nodeId, files: [...files] }, sessionId, timeoutMs);
       const actual = await inspect().catch(() => null);
       if (actual?.detached) {
@@ -666,8 +695,10 @@ export class CdpEngine {
     }
   }
 
-  async scroll(target: string, opts: { y?: number; direction?: string }, timeoutMs: number): Promise<string> {
+  async scroll(target: string, opts: { y?: number; direction?: string }, timeoutMs: number, signal?: AbortSignal): Promise<string> {
+    signal?.throwIfAborted();
     const sessionId = await this.session(target, timeoutMs);
+    signal?.throwIfAborted();
     const y = typeof opts.y === 'number' && Number.isFinite(opts.y) ? Math.round(Math.abs(opts.y)) : 3000;
     let js: string;
     switch (opts.direction) {
@@ -706,9 +737,11 @@ export class CdpEngine {
     }
   }
 
-  async back(target: string, timeoutMs: number): Promise<boolean> {
+  async back(target: string, timeoutMs: number, signal?: AbortSignal): Promise<boolean> {
+    signal?.throwIfAborted();
     const sessionId = await this.session(target, timeoutMs);
     const history = async () => {
+      signal?.throwIfAborted();
       const { currentIndex, entries } = await this.send('Page.getNavigationHistory', {}, sessionId, timeoutMs);
       if (typeof currentIndex !== 'number' || !Array.isArray(entries) || typeof entries[currentIndex]?.id !== 'number') {
         throw new EngineError('无法读取页面历史', 500);
@@ -717,13 +750,14 @@ export class CdpEngine {
     };
     const { current, previous } = await history();
     if (previous === undefined) return false;
+    signal?.throwIfAborted();
     await this.send('Page.navigateToHistoryEntry', { entryId: previous }, sessionId, timeoutMs);
     // 同一 URL 也能有多条历史。旧页可能已 complete，先等条目切换再查加载状态。
     const deadline = Date.now() + Math.min(timeoutMs, 15_000);
     do {
       const id = (await history()).current;
       if (id === previous) {
-        await this.waitForLoad(sessionId, timeoutMs);
+        await this.waitForLoad(sessionId, timeoutMs, signal);
         if ((await history()).current === previous) return true;
         break;
       }
@@ -733,8 +767,10 @@ export class CdpEngine {
     throw new EngineError('未能确认回到上一条历史记录，请先查看当前页面', 400);
   }
 
-  async close(target: string, timeoutMs: number): Promise<void> {
+  async close(target: string, timeoutMs: number, signal?: AbortSignal): Promise<void> {
+    signal?.throwIfAborted();
     await this.ensureConnected(timeoutMs);
+    signal?.throwIfAborted();
     try {
       await this.send('Target.closeTarget', { targetId: target }, undefined, timeoutMs);
     } catch (err) {
@@ -744,6 +780,7 @@ export class CdpEngine {
     const session = this.sessions.get(target);
     if (session) this.guardedSessions.delete(session);
     this.sessions.delete(target);
+    this.attaching.delete(target);
     this.managed.delete(target);
   }
 

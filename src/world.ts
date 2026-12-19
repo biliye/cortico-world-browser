@@ -360,6 +360,7 @@ export class BrowserWorld implements World {
   private host: WorldHost | null = null;
   private idleTimer: NodeJS.Timeout | null = null;
   private readonly retiring = new Set<string>();
+  private readonly inUse = new Map<string, number>();
   private state: 'idle' | 'starting' | 'ready' | 'failed' | 'stopped' = 'idle';
   private lastError = '';
   /** 连上的浏览器名（`/json/version` 报的，例如 `Chrome/138…`），没有时为配置里的那个。 */
@@ -626,10 +627,10 @@ export class BrowserWorld implements World {
    *
    * 这是"她想让他看"的动作，不是默认行为——平时她的窗口在屏幕外，媒体照样播、也不打扰他。
    */
-  private async show(targetId: string): Promise<{ visibility: string; raise: RaiseResult } | { error: string } | null> {
+  private async show(targetId: string, signal?: AbortSignal): Promise<{ visibility: string; raise: RaiseResult } | { error: string } | null> {
     if (!this.own) return null;
     try {
-      return await showTarget(this.engine.socketEndpoint, targetId, Math.min(5000, this.timeout()));
+      return await showTarget(this.engine.socketEndpoint, targetId, Math.min(5000, this.timeout()), signal);
     } catch (err) {
       return { error: describe(err) };
     }
@@ -642,21 +643,22 @@ export class BrowserWorld implements World {
    * 页面在一个自己窗口里就足以让它是 `visible`、媒体照播，而且不抬窗口、不抢焦点。
    * 建不成时退回后台 tab（她仍然能读页，只是媒体播不了），并在回执里说明——别让一次失败变成没手可用。
    */
-  private async newPage(): Promise<{ targetId: string; note: string }> {
+  private async newPage(signal?: AbortSignal): Promise<{ targetId: string; note: string }> {
+    signal?.throwIfAborted();
     const timeoutMs = this.timeout();
     if (this.own) {
       try {
-        const { targetId } = await createWindow(this.engine.socketEndpoint, 'about:blank', Math.min(timeoutMs, 5000));
+        const { targetId } = await createWindow(this.engine.socketEndpoint, 'about:blank', Math.min(timeoutMs, 5000), signal);
         return { targetId, note: '' };
       } catch (err) {
-        const targetId = await this.engine.openBlank(timeoutMs);
+        const targetId = await this.engine.openBlank(timeoutMs, signal);
         return {
           targetId,
           note: `（这次没能给她开独立窗口：${describe(err)}。退回了后台 tab —— 页面能读，但**媒体播不了**。）`,
         };
       }
     }
-    return { targetId: await this.engine.openBlank(timeoutMs), note: '' };
+    return { targetId: await this.engine.openBlank(timeoutMs, signal), note: '' };
   }
 
   /** 给视频模块领一个页面：要么核验它点名的那个 target，要么建一个 about:blank 的窗口。 */
@@ -683,6 +685,18 @@ export class BrowserWorld implements World {
     this.mine.set(targetId, Date.now());
   }
 
+  /** 最后一个调用退出时才开始计闲置时间，失败与取消也要释放。 */
+  private async usingTarget<T>(target: string, action: () => T | Promise<T>): Promise<T> {
+    if (!this.mine.has(target)) return action();
+    this.inUse.set(target, (this.inUse.get(target) ?? 0) + 1);
+    try { return await action(); }
+    finally {
+      const remaining = this.inUse.get(target)! - 1;
+      if (remaining) this.inUse.set(target, remaining);
+      else { this.inUse.delete(target); this.touch(target); }
+    }
+  }
+
   /** 定时器只收后台 tab，工具调用也收独立窗口。两条路径共用归属、观看保护与重试逻辑。 */
   private sweepIdle(backgroundOnly = false): void {
     if (!this.engine.connected) return;
@@ -690,7 +704,7 @@ export class BrowserWorld implements World {
     const now = Date.now();
     for (const [target, usedAt] of this.mine) {
       if (backgroundOnly && !this.engine.isBackgroundTab(target)) continue;
-      if (now - usedAt < limit || this.retiring.has(target) || this.video.protects(target)) continue;
+      if (now - usedAt < limit || this.inUse.has(target) || this.retiring.has(target) || this.video.protects(target)) continue;
       this.retiring.add(target);
       void this.video.mutateTarget(target, () => this.engine.close(target, 5000)).then(() => {
         this.mine.delete(target);
@@ -767,53 +781,77 @@ export class BrowserWorld implements World {
       { ...BROWSER_SHOT_TOOL, handler: this.shot.bind(this) },
       { ...BROWSER_NAVIGATE_TOOL, handler: this.navigate.bind(this) },
       { ...BROWSER_TABS_TOOL, handler: this.tabs.bind(this) },
-      { ...BROWSER_FOCUS_TOOL, handler: args => this.focus(args) },
+      { ...BROWSER_FOCUS_TOOL, handler: (args, ctx) => this.focus(args, false, ctx.signal) },
       { ...BROWSER_CLOSE_TOOL, handler: this.close.bind(this) },
       { ...BROWSER_FIND_URL_TOOL, handler: this.findUrl.bind(this) },
     ];
-    // 带 target 的调用刷新闲置时间。
+    // 带 target 的调用在等待重连和执行期间都保护该页。
     if (this.opts.cfg.video.enabled) defs.push(...this.video.tools());
     return defs.map((def) => ({
       ...def,
       handler: async (args, ctx) => {
-        const target = str(args.target);
-        if (target && def.name !== 'browser_video_open') this.touch(target);
-        if (target && (def.name === 'browser_navigate' || def.name === 'browser_close')) {
-          if (def.name === 'browser_close' && !this.mine.has(target)) return def.handler(args, ctx);
-          return this.video.mutateTarget(target, () => def.handler(args, ctx));
+        if (ctx.signal?.aborted) return fail('操作已取消，未执行。');
+        const target = def.name === 'browser_video_open' ? '' : str(args.target);
+        const cancelled = () => fail('操作已取消。已发出的操作可能已生效，请先核对页面。');
+        try {
+          const result = await this.usingTarget(target, () => def.handler(args, ctx));
+          return ctx.signal?.aborted ? cancelled() : result;
+        } catch (err) {
+          if (ctx.signal?.aborted) return cancelled();
+          throw err;
         }
-        return def.handler(args, ctx);
       },
     }));
   }
 
   // ——— 工具实现 ———
 
-  private async open(args: Record<string, unknown>, ctx: ToolCallContext): Promise<ToolOutcome> {
-    const raw = str(args.url);
-    if (!raw) return fail('url 是空的：给一个要打开的地址。');
+  private async withNewPage(ctx: ToolCallContext, action: (target: string, note: string) => Promise<ToolOutcome>): Promise<ToolOutcome> {
     const notReady = await this.ensureReady();
     if (notReady) return fail(notReady);
 
     // ① 先建一个空白页，**拿到 id 就先认下来**——后面无论导航成不成，这个页面都认得出、关得掉，
     //    不会再留孤儿。专属模式下建的是"一个她自己的窗口"（不激活、屏幕外：媒体能播、不打扰他），
     //    借他日常那个浏览器时仍是后台 tab。
-    let targetId: string;
-    let openNote = '';
+    let created: { targetId: string; note: string };
     try {
-      const created = await this.newPage();
-      targetId = created.targetId;
-      openNote = created.note;
+      created = await this.newPage(ctx.signal);
     } catch (err) {
       return fail(this.explain(err, 'open'));
     }
+    const {targetId, note} = created;
     this.mine.set(targetId, Date.now());
+    return this.usingTarget(targetId, async () => {
+      try {
+        ctx.signal?.throwIfAborted();
+        return await action(targetId, note);
+      } finally {
+        if (ctx.signal?.aborted) {
+          try {
+            await this.engine.close(targetId, 3000);
+            this.mine.delete(targetId);
+            this.seen.delete(targetId);
+          } catch {
+            // 仅清理本次新建的页，失败时保留归属供闲置回收重试。
+          }
+        }
+      }
+    });
+  }
 
+  private async open(args: Record<string, unknown>, ctx: ToolCallContext): Promise<ToolOutcome> {
+    const raw = str(args.url);
+    if (!raw) return fail('url 是空的：给一个要打开的地址。');
+    return this.withNewPage(ctx, (target, note) => this.openAndRead(target, note, raw, ctx));
+  }
+
+  private async openAndRead(targetId: string, openNote: string, raw: string, ctx: ToolCallContext): Promise<ToolOutcome> {
     // ② 再单独导航。这一段走 navTimeout()，比普通调用宽：慢站点上把导航卡在普通超时里，
     //    回执只能说「没等到」；宽出来这一截是让引擎把加载等到位、或把真实的失败带回来。
     try {
-      await this.engine.navigate(targetId, withScheme(raw), this.navTimeout());
+      await this.engine.navigate(targetId, withScheme(raw), this.navTimeout(), ctx.signal);
     } catch (err) {
+      ctx.signal?.throwIfAborted();
       const told = this.explain(err, '导航', 'nav');
       const page = this.engine.connected ? await this.dump(targetId, null, 600, ctx, NAV_FAILED_DUMP_MS) : null;
       return fail(
@@ -843,43 +881,15 @@ export class BrowserWorld implements World {
   private async searchPage(args: Record<string, unknown>, engine: SearchEngineId, ctx: ToolCallContext): Promise<ToolOutcome> {
     const query = str(args.query);
     const count = clampCount(typeof args.count === 'number' ? args.count : undefined);
-    const notReady = await this.ensureReady();
-    if (notReady) return fail(notReady);
-
-    ctx.signal?.throwIfAborted();
-    // 与 browser_open 同一套：先建空白页拿到 id（“认下来”），失败也不会留孤儿页面。
-    let targetId: string;
-    let openNote = '';
-    try {
-      const created = await this.newPage();
-      targetId = created.targetId;
-      openNote = created.note;
-    } catch (err) {
-      return fail(this.explain(err, '搜索'));
-    }
-    this.mine.set(targetId, Date.now());
-
-    try {
-      ctx.signal?.throwIfAborted();
-      await this.engine.navigate(targetId, searchUrl(engine, query), this.navTimeout(), ctx.signal);
-      ctx.signal?.throwIfAborted();
-      return await this.extractSearch(targetId, engine, query, count, openNote, ctx);
-    } catch (err) {
-      return fail(
-        `${this.explain(err, '打开搜索结果页', 'nav')}\n` +
-          `target: ${targetId} 可重读或关闭。`,
-      );
-    } finally {
-      if (ctx.signal?.aborted) {
-        try {
-          await this.engine.close(targetId, 3000);
-          this.mine.delete(targetId);
-          this.seen.delete(targetId);
-        } catch {
-          // 保留归属，供闲置回收重试。
-        }
+    return this.withNewPage(ctx, async (targetId, openNote) => {
+      try {
+        await this.engine.navigate(targetId, searchUrl(engine, query), this.navTimeout(), ctx.signal);
+        ctx.signal?.throwIfAborted();
+        return await this.extractSearch(targetId, engine, query, count, openNote, ctx);
+      } catch (err) {
+        return fail(`${this.explain(err, '打开搜索结果页', 'nav')}\ntarget: ${targetId} 可重读或关闭。`);
       }
-    }
+    });
   }
 
   private async extractSearch(targetId: string, engine: SearchEngineId, query: string, count: number, openNote: string, ctx: ToolCallContext): Promise<ToolOutcome> {
@@ -943,7 +953,7 @@ export class BrowserWorld implements World {
 
     let result: EvalResult;
     try {
-      result = await this.engine.evaluate(target, expression, this.timeout());
+      result = await this.engine.evaluate(target, expression, this.timeout(), ctx.signal);
     } catch (err) {
       return fail(this.explain(err, 'eval'));
     }
@@ -965,7 +975,7 @@ export class BrowserWorld implements World {
     // 2026-10-12 量到：JS 点击开不出新页，真鼠标那一下会开出来。
     const before = await this.engine.targets(this.timeout()).catch(() => null);
     try {
-      const clicked = await this.engine.click(target, selector, native, this.timeout());
+      const clicked = await this.engine.click(target, selector, native, this.timeout(), ctx.signal);
       const info = await this.engine.info(target, this.timeout()).catch(() => null);
       const head = `已点击 ${native ? '（真实鼠标）' : ''}：${clicked.tag}${clicked.text ? ` 「${truncate(clicked.text, 80)}」` : ''}`;
       const tail = info ? `点击后此刻：${truncate(info.title, 150) || '(无标题)'} · ${displayUrl(info.url)}（${info.ready}）` : null;
@@ -1019,6 +1029,7 @@ export class BrowserWorld implements World {
         target,
         typeExpression(selector, value, args.submit === true),
         this.timeout(),
+        ctx.signal,
       );
     } catch (err) {
       return fail(this.explain(err, 'type'));
@@ -1045,7 +1056,7 @@ export class BrowserWorld implements World {
     if (notReady) return fail(notReady);
 
     try {
-      const count = await this.engine.setFiles(target, selector, files, this.timeout());
+      const count = await this.engine.setFiles(target, selector, files, this.timeout(), ctx.signal);
       return { text: `已给 ${selector} 挂上 ${count} 个文件。` };
     } catch (err) {
       return fail(this.explain(err, 'upload'));
@@ -1061,7 +1072,7 @@ export class BrowserWorld implements World {
     const to = ['down', 'up', 'top', 'bottom'].includes(str(args.to)) ? str(args.to) : 'down';
     const y = clampInt(args.y, 3000, 0, 1_000_000);
     try {
-      const said = await this.engine.scroll(target, { direction: to, y }, this.timeout());
+      const said = await this.engine.scroll(target, { direction: to, y }, this.timeout(), ctx.signal);
       return { text: said || `已滚动（${to}）` };
     } catch (err) {
       return fail(this.explain(err, 'scroll'));
@@ -1104,9 +1115,12 @@ export class BrowserWorld implements World {
     if (notReady) return fail(notReady);
 
     try {
-      if (back) {
-        if (!await this.engine.back(target, this.navTimeout())) return fail('当前页面没有可后退的历史记录。');
-      } else await this.engine.navigate(target, withScheme(url), this.navTimeout());
+      const moved = await this.video.navigateTarget(target, async () => {
+        if (back) return this.engine.back(target, this.navTimeout(), ctx.signal);
+        await this.engine.navigate(target, withScheme(url), this.navTimeout(), ctx.signal);
+        return true;
+      });
+      if (!moved) return fail('当前页面没有可后退的历史记录。');
       const info = await this.engine.info(target, this.timeout()).catch(() => null);
       const where = info ? `${truncate(info.title, 150) || '(无标题)'} · ${displayUrl(info.url)}（${info.ready}）` : '页面已响应';
       return { text: `${back ? '已后退' : '已导航'}：${where}` };
@@ -1159,7 +1173,8 @@ export class BrowserWorld implements World {
     if (notReady) return fail(notReady);
 
     try {
-      await this.engine.close(target, this.timeout());
+      ctx.signal?.throwIfAborted();
+      await this.video.mutateTarget(target, () => this.engine.close(target, this.timeout(), ctx.signal), ctx.signal);
     } catch (err) {
       return fail(this.explain(err, 'close'));
     }
@@ -1168,7 +1183,7 @@ export class BrowserWorld implements World {
     return { text: `已关闭 ${target}。` };
   }
 
-  private async focus(args: Record<string, unknown>, operator = false): Promise<ToolOutcome> {
+  private async focus(args: Record<string, unknown>, operator = false, signal?: AbortSignal): Promise<ToolOutcome> {
     const target = str(args.target);
     if (!target) return fail('target 是空的：给 browser_open 或 browser_tabs 回的那个 target。');
     if (!this.own) {
@@ -1182,7 +1197,8 @@ export class BrowserWorld implements World {
     }
     const notReady = await this.ensureReady();
     if (notReady) return fail(notReady);
-    const result = await this.show(target);
+    signal?.throwIfAborted();
+    const result = await this.show(target, signal);
     if (result === null) return fail('没能把它搬到他眼前。');
     if ('error' in result) {
       return fail(

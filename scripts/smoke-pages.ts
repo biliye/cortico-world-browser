@@ -5,7 +5,7 @@ import { createServer } from 'node:http';
 import type { AddressInfo } from 'node:net';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
-import puppeteer from 'puppeteer-core';
+import puppeteer, { type Page } from 'puppeteer-core';
 import { OwnBrowser, chromeProfileDir } from '../src/own-browser.ts';
 import { CdpEngine } from '../src/cdp-engine.ts';
 import { readExpression, typeExpression } from '../src/page-scripts.ts';
@@ -86,6 +86,40 @@ try {
   assert.equal(await evaluate('history.state.n'), 1);
   const file = join(profile, 'fixture.txt');
   writeFileSync(file, 'local upload');
+  // 在真实 CDP 回复到达时取消，同时检查后续命令和页面上的实际效果。
+  const wire = engine as unknown as {send(method:string, ...args:unknown[]):Promise<unknown>};
+  const send = wire.send.bind(engine);
+  for (const [action, stopAt, forbidden] of [
+    ['type','Fetch.enable','Runtime.evaluate'],
+    ['click','Runtime.evaluate','Input.dispatchMouseEvent'],
+    ['upload','Runtime.callFunctionOn','DOM.setFileInputFiles'],
+  ]) {
+    const tab: Page = await browser.newPage();
+    await tab.setContent(`<form onsubmit="event.preventDefault();window.sent++">
+      <input id=code name=code><button type=button id=btn onclick="window.hits++">Click</button>
+      <input id=file type=file></form><script>window.hits=window.sent=0</script>`);
+    const cdp = await tab.createCDPSession();
+    const id = (await cdp.send('Target.getTargetInfo')).targetInfo.targetId;
+    await cdp.detach();
+    const ctrl = new AbortController();
+    const after: string[] = [];
+    wire.send = async (method,...args) => {
+      if (ctrl.signal.aborted) after.push(method);
+      const response = await send(method,...args);
+      if (method === stopAt) ctrl.abort();
+      return response;
+    };
+    try {
+      const task = action === 'type' ? engine.evaluate(id, typeExpression('#code','sample',true), timeout, ctrl.signal)
+        : action === 'click' ? engine.click(id, '#btn', true, timeout, ctrl.signal)
+        : engine.setFiles(id, '#file', [file], timeout, ctrl.signal);
+      await assert.rejects(task, {name:'AbortError'});
+    } finally { wire.send = send; }
+    assert(!after.includes(forbidden));
+    assert.deepEqual(await engine.evaluate(id, '[hits, sent, document.querySelector("#file").files.length]', timeout),
+      {ok:true,value:[0,0,0]});
+    await engine.close(id, timeout);
+  }
   await engine.setFiles(target, '#file', [file], timeout);
   assert.equal(await evaluate('document.querySelector("#file").files[0].text()'), 'local upload');
   await assert.rejects(engine.setFiles(target, '#missing', [file], timeout), /未找到元素/);
