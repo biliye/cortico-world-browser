@@ -26,7 +26,7 @@ export interface BrowserSearchConfig {
 export const SEARCH_DEFAULTS: BrowserSearchConfig = {
   order: '', fallbackEnabled: false,
   deepseek: { enabled: true }, tavily: { enabled: true, searchDepth: 'basic' },
-  bing: { enabled: true }, sogou: { enabled: true }, baidu: { enabled: true }, google: { enabled: true },
+  bing: { enabled: true }, sogou: { enabled: true }, baidu: { enabled: true }, google: { enabled: false },
 };
 
 export function isSearchProvider(value: string): value is SearchProviderId {

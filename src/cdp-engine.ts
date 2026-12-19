@@ -2,7 +2,7 @@
  * 进程内的 CDP 引擎：直接对浏览器说话，不再经过任何外部 proxy。
  *
  * 0.4.0 起 web-access 不再是依赖：原先那个 cdp-proxy 子进程做的事（发现浏览器、一条浏览器级
- * WebSocket、按 target 扁平会话、端口防探测、闲置 tab 回收），全部搬进这个类。移植时逐条对照
+ * WebSocket、按 target 扁平会话、端口防探测），全部搬进这个类。移植时逐条对照
  * 上游 v2.5.4（eze-is/web-access，MIT）的实现，语义保持一致；THIRD_PARTY_NOTICES 里有说明。
  *
  * 这个类只管机械的事——发现、连接、把命令发出去、把回执拆成人能读的形状。
@@ -67,8 +67,6 @@ export interface CdpEngineOptions {
    * 那个实例由 World 起停（`own-browser.ts`），端口是我们自己定的，不需要发现。
    */
   fixedPort?: number;
-  /** 页面闲置多久被自动关掉（分钟）。只管本引擎**建出来**的 tab；她的窗口不归这里管。 */
-  tabIdleMinutes: number;
 }
 
 interface VersionInfo {
@@ -79,7 +77,6 @@ interface VersionInfo {
 const VERSION_TIMEOUT_MS = 5000;
 /** 每条 CDP 命令的兜底超时——上游是固定 30 秒；没有给调用方超时的路径都用它。 */
 const COMMAND_TIMEOUT_MS = 30_000;
-const IDLE_SWEEP_INTERVAL_MS = 60_000;
 
 export class CdpEngine {
   private ws: WebSocket | null = null;
@@ -89,16 +86,11 @@ export class CdpEngine {
   private readonly sessions = new Map<string, string>();
   /** 已启用端口拦截的会话，避免重复启用。 */
   private readonly guardedSessions = new Set<string>();
-  /** 本引擎建出来的页面：targetId → 最后一次用到的时刻。闲置回收与 stop() 只关这些。 */
-  private readonly managed = new Map<string, number>();
+  /** stop() 只关本引擎创建的后台 tab。闲置回收由 World 统一负责。 */
+  private readonly managed = new Set<string>();
   private discovery: DebugPortDiscovery | null = null;
   private connecting: Promise<void> | null = null;
-  private idleTimer: NodeJS.Timeout | null = null;
-  private readonly tabIdleMs: number;
-
-  constructor(private readonly opts: CdpEngineOptions) {
-    this.tabIdleMs = Math.max(1, Math.round(opts.tabIdleMinutes * 60_000));
-  }
+  constructor(private readonly opts: CdpEngineOptions) {}
 
   get connected(): boolean {
     return this.ws !== null && this.ws.readyState === WebSocket.OPEN;
@@ -129,6 +121,7 @@ export class CdpEngine {
    */
   async connect(log: Logger | null, timeoutMs: number): Promise<string | null> {
     if (this.connected) return null;
+    if (this.ws) this.disconnected(this.ws);
     if (this.connecting) {
       try {
         await this.connecting;
@@ -173,7 +166,6 @@ export class CdpEngine {
           this.discovery = null; // ws 地址可能是旧的（浏览器重启过）：作废，下次重新发现
           throw err;
         }
-        this.startIdleSweep(log);
         return;
       }
       // 候选二：发现文件里那行 ws 路径直连。有些浏览器对新式开关只留 WebSocket 这一个口，
@@ -182,7 +174,6 @@ export class CdpEngine {
         try {
           await this.openSocket(`ws://127.0.0.1:${discovery.port}${discovery.wsPath}`, Math.min(remaining(deadline), 3000));
           log?.info('HTTP 发现端点不应答，改用发现文件里的 ws 路径直连', { port: discovery.port });
-          this.startIdleSweep(log);
           return;
         } catch {
           // 两条都不通，走下面的报错
@@ -197,6 +188,7 @@ export class CdpEngine {
           : `端口 ${discovery.port} 上的浏览器没应答 /json/version`;
       await sleep(500);
     }
+    this.discovery = null;
     throw new Error(lastProblem || '连浏览器超时');
   }
 
@@ -228,6 +220,7 @@ export class CdpEngine {
   private attachSocket(ws: WebSocket): void {
     this.ws = ws;
     ws.addEventListener('message', (ev: MessageEvent) => {
+      if (this.ws !== ws) return;
       let msg: CdpMessage;
       try {
         msg = JSON.parse(String(ev.data)) as CdpMessage;
@@ -239,6 +232,13 @@ export class CdpEngine {
         const targetId = msg.params.targetInfo?.targetId;
         if (typeof msg.params.sessionId === 'string' && typeof targetId === 'string') {
           this.sessions.set(targetId, msg.params.sessionId);
+        }
+      }
+      if (msg.method === 'Target.detachedFromTarget' && typeof msg.params?.sessionId === 'string') {
+        const detached = msg.params.sessionId;
+        this.guardedSessions.delete(detached);
+        for (const [target, session] of this.sessions) {
+          if (session === detached) this.sessions.delete(target);
         }
       }
       // 端口防探测：页面想摸调试口，当场拒掉。别的本地服务一概不拦。
@@ -259,18 +259,24 @@ export class CdpEngine {
         }
       }
     });
-    ws.addEventListener('close', () => {
-      // 浏览器关了或者调试口断了：全部状态作废，下次调用重新发现、重连。
-      this.ws = null;
-      this.sessions.clear();
-      this.guardedSessions.clear();
-      this.managed.clear();
-      this.discovery = null;
-      this.stopIdleSweep();
-    });
+    ws.addEventListener('close', () => this.disconnected(ws));
     ws.addEventListener('error', () => {
       try { ws.close(); } catch { /* close 自己会走上面的分支 */ }
     });
+  }
+
+  private disconnected(ws: WebSocket): void {
+    if (ws !== this.ws) return;
+    for (const waiter of this.pending.values()) {
+      clearTimeout(waiter.timer);
+      waiter.reject(new EngineError('WebSocket 未连接（连接已断开）', 500));
+    }
+    this.pending.clear();
+    this.ws = null;
+    this.sessions.clear();
+    this.guardedSessions.clear();
+    // 掉线后页面可能仍在，重连后继续按原归属回收，stop 才清空。
+    this.discovery = null;
   }
 
   // ——— 命令 ———
@@ -347,51 +353,13 @@ export class CdpEngine {
     }
   }
 
-  // ——— 闲置回收与停机 ———
-
-  /** 任何带 target 的调用都记一笔「刚用过」。只管引擎自己建出来的页面。 */
-  touch(targetId: string): void {
-    if (this.managed.has(targetId)) this.managed.set(targetId, Date.now());
-  }
-
-  private startIdleSweep(log: Logger | null): void {
-    this.stopIdleSweep();
-    this.idleTimer = setInterval(() => {
-      void this.sweepIdle(log);
-    }, IDLE_SWEEP_INTERVAL_MS);
-    this.idleTimer.unref();
-  }
-
-  private stopIdleSweep(): void {
-    if (this.idleTimer) {
-      clearInterval(this.idleTimer);
-      this.idleTimer = null;
-    }
-  }
-
-  /** 闲置的页面关掉。与上游一样：60 秒一扫，只关自己建出来的那批，关不掉的下次再试。 */
-  private async sweepIdle(log: Logger | null): Promise<void> {
-    if (!this.connected) return;
-    const now = Date.now();
-    for (const [targetId, usedAt] of [...this.managed]) {
-      if (now - usedAt < this.tabIdleMs) continue;
-      this.managed.delete(targetId);
-      this.sessions.delete(targetId);
-      try {
-        await this.send('Target.closeTarget', { targetId });
-        log?.info('闲置的页面被自动关掉', { targetId });
-      } catch {
-        // 页面可能已经没了
-      }
-    }
-  }
+  isBackgroundTab(target: string): boolean { return this.managed.has(target); }
 
   /**
    * 停机：把本引擎建出来的页面关掉（与上游 proxy 退出时的行为一致），然后断开 WebSocket。
    * 她的窗口（`createWindow` 建的）与操作员自己的页面**都不在** `managed` 里，不受影响。
    */
   async stop(): Promise<void> {
-    this.stopIdleSweep();
     const ws = this.ws;
     if (ws) {
       const targets = [...this.managed.keys()];
@@ -402,9 +370,11 @@ export class CdpEngine {
           // 关不掉就算了
         }
       }
-      this.managed.clear();
     }
-    const closing = ws ? new Promise<void>((resolve) => ws.addEventListener('close', () => resolve(), { once: true })) : null;
+    this.managed.clear();
+    const closing = ws && ws.readyState !== WebSocket.CLOSED
+      ? new Promise<void>(resolve => ws.addEventListener('close', () => resolve(), { once: true }))
+      : null;
     try { ws?.close(); } catch { /* 已经关了 */ }
     await closing;
     this.ws = null;
@@ -418,9 +388,10 @@ export class CdpEngine {
   /** 列出浏览器里的页面。连不上浏览器时抛 EngineError。 */
   async targets(timeoutMs: number): Promise<PageTarget[]> {
     await this.ensureConnected(timeoutMs);
+    const managedBefore = [...this.managed];
     const result = await this.send('Target.getTargets', {}, undefined, timeoutMs);
     const infos = Array.isArray(result.targetInfos) ? result.targetInfos : [];
-    return infos
+    const pages = infos
       .filter((item): item is Record<string, unknown> => typeof item === 'object' && item !== null)
       .filter((item) => item.type === 'page')
       .map((item) => ({
@@ -429,6 +400,11 @@ export class CdpEngine {
         title: typeof item.title === 'string' ? item.title : '',
       }))
       .filter((target) => target.targetId !== '');
+    const live = new Set(pages.map(page => page.targetId));
+    for (const target of managedBefore) {
+      if (!live.has(target)) this.managed.delete(target);
+    }
+    return pages;
   }
 
   /**
@@ -442,7 +418,7 @@ export class CdpEngine {
     const result = await this.send('Target.createTarget', { url: 'about:blank', background: true }, undefined, timeoutMs);
     const targetId = typeof result.targetId === 'string' ? result.targetId : '';
     if (!targetId) throw new EngineError('建页面没拿到 targetId', 500);
-    this.managed.set(targetId, Date.now());
+    this.managed.add(targetId);
     return targetId;
   }
 
@@ -570,7 +546,7 @@ export class CdpEngine {
     const root = (doc.root as { nodeId?: unknown } | undefined)?.nodeId;
     if (typeof root !== 'number') throw new EngineError('拿不到页面的 DOM 根', 500);
     const node = await this.send('DOM.querySelector', { nodeId: root, selector }, sessionId, timeoutMs);
-    const nodeId = (node.node as { nodeId?: unknown } | undefined)?.nodeId;
+    const nodeId = node.nodeId;
     if (typeof nodeId !== 'number' || nodeId === 0) {
       throw new EngineError(`未找到元素: ${selector}`, 400);
     }
@@ -602,18 +578,11 @@ export class CdpEngine {
     return typeof result.result?.value === 'string' ? result.result.value : '';
   }
 
-  /**
-   * 导航并等加载。
-   *
-   * 两个与上游一致的口径：
-   * - `Page.navigate` 的 `errorText`（DNS 解析失败之类）**不抛错**——上游也没看它；
-   *   页面打没打开由回执里的 title/url/ready 说话。
-   * - 等加载是每 500ms 轮询 `readyState`，15 秒预算，**超时不算失败**（上游如此）；
-   *   真正报错的是命令本身没回话或页面没了。
-   */
+  /** 导航失败也可能以成功的协议响应返回，先检查 errorText。 */
   async navigate(target: string, url: string, timeoutMs: number): Promise<void> {
     const sessionId = await this.session(target, timeoutMs);
-    await this.send('Page.navigate', { url }, sessionId, timeoutMs);
+    const result = await this.send('Page.navigate', { url }, sessionId, timeoutMs);
+    if (typeof result.errorText === 'string' && result.errorText) throw new EngineError(result.errorText, 400);
     await this.waitForLoad(sessionId, timeoutMs);
   }
 
@@ -625,7 +594,14 @@ export class CdpEngine {
 
   async close(target: string, timeoutMs: number): Promise<void> {
     await this.ensureConnected(timeoutMs);
-    await this.send('Target.closeTarget', { targetId: target }, undefined, timeoutMs);
+    try {
+      await this.send('Target.closeTarget', { targetId: target }, undefined, timeoutMs);
+    } catch (err) {
+      // 已由用户或浏览器关闭，目标状态已经达成。其他失败保留归属供重试。
+      if (!/No target with given id/i.test(describe(err))) throw err;
+    }
+    const session = this.sessions.get(target);
+    if (session) this.guardedSessions.delete(session);
     this.sessions.delete(target);
     this.managed.delete(target);
   }
@@ -670,6 +646,7 @@ export class CdpEngine {
       } catch {
         // 这一次没问到就算了：页面可能正卡着，下一轮再试
       }
+      if (!this.connected) throw new EngineError('WebSocket 未连接', 500);
       await sleep(500);
     }
   }
@@ -750,7 +727,7 @@ type CdpResult = Record<string, unknown> & {
   sessionId?: unknown;
   data?: unknown;
   root?: unknown;
-  node?: unknown;
+  nodeId?: unknown;
 };
 
 function remaining(deadline: number): number {

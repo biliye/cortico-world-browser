@@ -180,6 +180,13 @@ describe('Browser World', () => {
     expect(vars['browser.front']).toContain('媒体');
   });
 
+  it('关闭视频后不注入视频说明或工具', () => {
+    const video = {...BROWSER.defaults().video, enabled:false};
+    const world = bareWorld({video});
+    expect(world.envPromptVars()['browser.videoGuide']).toBe('');
+    expect(world.tools().some(t => t.name.startsWith('browser_video_'))).toBe(false);
+  });
+
   it('没连过浏览器时 stop() 是空操作', async () => {
     await expect(bareWorld().stop()).resolves.toBeUndefined();
   });
@@ -235,6 +242,20 @@ describe('Browser World', () => {
   });
 
   describe('起停', () => {
+    it('关闭就绪事件后，状态和工具照常工作，连接失败仍通知', async () => {
+      const fake = await makeFake();
+      const world = await borrowedWorld(fake, {emitReadyEvent:false});
+      const host = new FakeHost();
+      await world.start(host);
+      expect(host.events).toHaveLength(0);
+      expect(world.webUi().lamps?.[0].state).toBe('online');
+      expect((await call(world,'browser_tabs')).failed).toBeFalsy();
+      await world.stop();
+      fake.controls.wsDead = true;
+      await world.start(host);
+      expect(host.events.map(e => e.type)).toEqual(['browser.down']);
+    });
+
     it('连上浏览器后投一条 internal 的就绪事件', async () => {
       const fake = await makeFake();
       const world = await borrowedWorld(fake);
@@ -327,6 +348,56 @@ describe('Browser World', () => {
       const closed = await call(world, 'browser_close', { target: 'T1' });
       expect(closed.failed).toBeUndefined();
       expect(closed.text).toContain('已关闭');
+    });
+
+    it('协议返回 errorText 时开页报失败，搜索可切换引擎，失败页可关', async () => {
+      const fake = await makeFake();
+      fake.controls.navErrorText = 'net::ERR_NAME_NOT_RESOLVED';
+      const search = {...BROWSER.defaults().search, fallbackEnabled:true, order:'bing,sogou'};
+      const world = await borrowedWorld(fake, {search});
+      await world.start(new FakeHost());
+      const opened = await call(world, 'browser_open', {url:'example.test'});
+      expect(opened.failed).toBe(true);
+      expect(opened.text).toContain('net::ERR_NAME_NOT_RESOLVED');
+      expect(opened.text).toContain('target: T1');
+      expect((await call(world, 'browser_close', {target:'T1'})).failed).toBeFalsy();
+      const result = await call(world, 'browser_search', {query:'x'});
+      expect(result.failed).toBe(true);
+      expect(fake.controls.navBodies[2]).toContain('sogou.com');
+      expect(result.text).toContain('target: T2');
+    });
+
+    it('导航途中断线立即报连接错误，下一次工具可重连', async () => {
+      const fake = await makeFake();
+      const world = await borrowedWorld(fake);
+      await world.start(new FakeHost());
+      fake.controls.disconnectOnNavigate = true;
+      const out = await call(world, 'browser_open', {url:'example.org'});
+      expect(out.failed).toBe(true);
+      expect(out.text).toContain('浏览器没连上');
+      expect(out.text).not.toContain('不是浏览器坏了');
+      fake.controls.disconnectOnNavigate = false;
+      expect((await call(world,'browser_tabs')).failed).toBeFalsy();
+      await world.stop();
+      expect(fake.controls.closed).toEqual(['T1']);
+    }, 4000);
+
+    it('回执限制默认链接数，可关闭或展开链接，JS 可指定长度', async () => {
+      const fake = await makeFake();
+      const world = await borrowedWorld(fake);
+      await world.start(new FakeHost());
+      fake.controls.evalReply = () => ({ok:true,value:{...PAGE_DUMP.value,
+        links: Array.from({length:12},(_,i)=>({text:'标题',url:'https://example.com/link/'+i}))}});
+      const opened = await call(world,'browser_open',{url:'example.com'});
+      expect(opened.text).toContain('仅前 6 条');
+      expect(opened.text).not.toContain('/link/6');
+      const read = (maxLinks:number) => call(world,'browser_read',{target:'T1',maxLinks});
+      expect((await read(0)).text).not.toContain('/link/');
+      expect((await read(12)).text).toContain('/link/11');
+      fake.controls.evalReply = () => ({ok:true,value:'x'.repeat(5000)});
+      const js = (maxChars?:number) => call(world,'browser_js',{target:'T1',expression:'1',maxChars});
+      expect((await js()).text).not.toContain('x'.repeat(4001));
+      expect((await js(5000)).text).toContain('x'.repeat(5000));
     });
 
     it('站点打不开（CDP 命令超时）：说清哪一类、不贴开关那句，tab 留着且关得掉', async () => {
@@ -429,7 +500,7 @@ describe('Browser World', () => {
       expect(fake.controls.dispatches).toBe(2); // mousePressed + mouseReleased
     });
 
-    it('browser_type：填进去之后回执带当前值与提交方式；选项不存在时回失败', async () => {
+    it('browser_type：回执不重复字段值，提交只报告请求；选项不存在时回失败', async () => {
       const fake = await makeFake();
       fake.controls.pages = [{ targetId: 'X1', url: 'https://example.com/a', title: '甲' }];
       fake.controls.evalReply = () => ({ ok: true, value: { ok: true, applied: 'value', value: '北京时间', submitted: 'form' } });
@@ -437,8 +508,8 @@ describe('Browser World', () => {
       await world.start(new FakeHost());
 
       const out = await call(world, 'browser_type', { target: 'X1', selector: 'input', value: '北京时间', submit: true });
-      expect(out.text).toContain('北京时间');
-      expect(out.text).toContain('已提交');
+      expect(out.text).not.toContain('北京时间');
+      expect(out.text).toContain('已请求提交');
       expect(fake.controls.evalBodies.at(-1)).toContain('requestSubmit');
 
       fake.controls.evalReply = () => ({ ok: true, value: { ok: false, error: '这个 select 里没有这个选项: 乙' } });
@@ -460,6 +531,10 @@ describe('Browser World', () => {
       });
       expect(out.text).toContain('2 个文件');
       expect(fake.controls.uploads.at(-1)?.count).toBe(2);
+      expect(out.text).not.toContain('a.png');
+      const missing = await call(world, 'browser_upload', {target:'X1', selector:'#没有这个', files:['x']});
+      expect(missing.failed).toBe(true);
+      expect(fake.controls.uploads).toHaveLength(1);
     });
 
     it('browser_scroll：把方向透传过去', async () => {
@@ -512,6 +587,17 @@ describe('Browser World', () => {
       expect(out.text).toContain('他开的');
       expect(out.text).toContain('（我开的）');
       expect(out.text).toContain('target: HIS');
+    });
+
+    it('页面表不回传内联图片数据，保留 target', async () => {
+      const fake = await makeFake();
+      fake.controls.pages = [{targetId:'D', title:'image', url:'data:image/png;base64,' + 'a'.repeat(20000)}];
+      const world = await borrowedWorld(fake);
+      await world.start(new FakeHost());
+      const out = await call(world, 'browser_tabs');
+      expect(out.text).toContain('target: D');
+      expect(out.text).toContain('内联内容省略');
+      expect(out.text.length).toBeLessThan(200);
     });
 
     it('browser_close：只关自己开的，别人的拒绝并说明', async () => {
@@ -699,7 +785,13 @@ describe('她自己的浏览器实例', () => {
       // 配置里写正斜杠、大小写不一样，也要认出来。
       { pid: 14, commandLine: `"C:\\chrome.exe" --user-data-dir=f:/HER/Google/Chrome/User Data` },
     ];
-    expect(pickProfileHolders(rows, profile).map((row) => row.pid)).toEqual([11, 14]);
+    rows.push(
+      { pid: 15, commandLine: 'chrome "--user-data-dir=' + profile + ' Backup"' },
+      { pid: 16, commandLine: 'chrome --user-data-dir=other --other="' + profile + '"' },
+      { pid: 17, commandLine: 'chrome "--user-data-dir=' + profile + '"' },
+      { pid: 18, commandLine: 'chrome --user-data-dir="' + profile + '" --other' },
+    );
+    expect(pickProfileHolders(rows, profile).map(row => row.pid)).toEqual([11, 14, 17, 18]);
   });
 
   it('实例已经在跑时：复用它（不 spawn）', async () => {
@@ -817,6 +909,31 @@ describe('她自己的浏览器实例', () => {
     await sleep(20);
     await call(world, 'browser_tabs'); // 任何一次工具调用都会顺手扫一遍
     expect(fake.controls.closed).toContain(target);
+  });
+
+  it('后台 tab 的定时回收也尊重观看保护，关闭失败保留归属供重试', async () => {
+    const fake = await makeFake();
+    fake.controls.evalReply = () => PAGE_DUMP;
+    const world = await borrowedWorld(fake, {tabIdleMinutes: 0.00005});
+    await world.start(new FakeHost());
+    await call(world, 'browser_open', {url:'example.com'});
+    await sleep(20);
+    const lease = vi.spyOn(BilibiliSession.prototype, 'protects').mockReturnValue(true);
+    const tick = () => (world as unknown as {sweepIdle(backgroundOnly:boolean):void}).sweepIdle(true);
+    try {
+      tick();
+      await sleep(20);
+      expect(fake.controls.closed).toEqual([]);
+      lease.mockReturnValue(false);
+      fake.controls.rejectClose = true;
+      tick();
+      await sleep(20);
+      expect((await call(world,'browser_tabs')).text).toContain('我开的');
+      await sleep(20);
+      fake.controls.rejectClose = false;
+      tick();
+      await vi.waitFor(() => expect(fake.controls.closed).toEqual(['T1']));
+    } finally { lease.mockRestore(); }
   });
 
   it('观看租约保留视频页，同时回收其他闲置页；释放后视频页也可回收', async () => {
@@ -948,7 +1065,7 @@ describe('搜索', () => {
     expect(blank.failed).toBe(true);
     expect(blank.text).toContain('query 是空的');
 
-    const invalid = await call(world, 'browser_search', { query: '机械键盘', engine: 'google' });
+    const invalid = await call(world, 'browser_search', { query: '机械键盘', engine: 'unknown' });
     expect(invalid.failed).toBe(true);
     expect(fake.controls.navBodies).toHaveLength(0);
     const out = await call(world, 'browser_search', { query: '机械键盘' });

@@ -4,7 +4,7 @@
  * 0.4.0 起引擎在包内（`cdp-engine.ts` 直接对浏览器说 CDP），不再借 web-access 的 proxy——
  * 装完这个包就是全部，唯一的"外部"是浏览器本身。
  *
- * 环境默认是操作员日常用的那个浏览器（带着他所有网站的登录态），也可以配一个她专属的实例。
+ * 环境默认是操作员日常浏览器，共享登录态，也可以配一个她专属的实例。
  * 这个类做三件事：管连接的起停、把工具调用翻译成引擎调用、把浏览器里他自己的动向报成事件。
  *
  * 起停的口径：起不来不抛错——投一条 `browser.down`，让工具去报失败，这样 bot 知道
@@ -26,6 +26,7 @@ import { CdpEngine, EngineError, classifyEngineError, type EvalResult, type Page
 import { findUrl } from './find-url.ts';
 import { BilibiliSession, isBilibili } from './video/session.ts';
 import { VIDEO_DEFAULTS } from './video/config.ts';
+import { SEARCH_PROVIDERS } from './search-settings.ts';
 import { BrowserSearchService, BROWSER_FETCH_TOOL, type SearchServiceOptions } from './search-service.ts';
 import { BROWSER_CONFIG_GROUP, type BrowserConfigSection } from './config.ts';
 import { OwnBrowser, createWindow, showTarget } from './own-browser.ts';
@@ -34,6 +35,7 @@ import { readExpression, typeExpression } from './page-scripts.ts';
 import {
   SEARCH_COUNT_DEFAULT,
   SEARCH_COUNT_MAX,
+  SEARCH_FALLBACK_MAX,
   clampCount,
   normalizeHarvest,
   renderSearch,
@@ -45,12 +47,12 @@ import {
 const ENV_PROMPT_FILE = fileURLToPath(new URL('./ENV_PROMPT.md', import.meta.url));
 
 /** 开页时顺手读回的正文上限：够看清这个页面在讲什么，又不把上下文塞满。 */
-const OPEN_TEXT_MAX = 4000;
+const OPEN_TEXT_MAX = 1800;
 /** `browser_read` 的默认值与上限。 */
-const READ_TEXT_DEFAULT = 8000;
+const READ_TEXT_DEFAULT = 4000;
 const READ_TEXT_MAX = 40000;
 /** 回执里列几条链接。 */
-const LINKS_SHOWN = 20;
+const LINKS_SHOWN = 6;
 /** `browser_js` 回执里值序列化之后的上限。 */
 const JS_VALUE_MAX = 30000;
 /** `browser_tabs` 的变化段最多列几条。 */
@@ -133,17 +135,13 @@ export interface BrowserWorldOptions {
  */
 export const BROWSER_OPEN_TOOL: ToolSpec = {
   name: 'browser_open',
-  description:
-    'Open a page in a new background tab in the operator\'s own browser and return what the page shows: ' +
-    'title, URL, its readable text and its links. The tab carries the operator\'s login state. ' +
-    'Use the returned `target` value for every later call on that page. ' +
-    'A URL written without a scheme gets https:// in front of it.',
+  description: 'Open URL (default HTTPS) in the configured profile. Returns target, title, text and links.',
   tags: ['act', 'snapshot'],
   parameters: {
     type: 'object',
     additionalProperties: false,
     properties: {
-      url: { type: 'string', description: 'Address to open, for example `example.com/report`.' },
+      url: { type: 'string' },
     },
     required: ['url'],
   },
@@ -151,20 +149,16 @@ export const BROWSER_OPEN_TOOL: ToolSpec = {
 
 export const BROWSER_SEARCH_TOOL: ToolSpec = {
   name: 'browser_search',
-  description:
-    'Search the web through DeepSeek, Tavily or a browser search page. Returns titles, URLs, summaries and the actual engine. ' +
-    'Uses user-configured order, enabled engines and optional failure fallback. An explicit engine selects only that provider. ' +
-    'Successful empty results do not trigger fallback. DeepSeek query limit is 128 Unicode characters. ' +
-    'API search creates no tab; browser engines return a target you can read or close. Use browser_fetch for public article content, or browser_open for interactive pages.',
+  description: 'Search in configured order. Explicit engine disables fallback. DeepSeek query ≤128 characters. Web engines leave a result tab.',
   // 网页引擎会创建页面，因此工具保留 act 标签。
   tags: ['act', 'snapshot'],
   parameters: {
     type: 'object',
     additionalProperties: false,
     properties: {
-      query: { type: 'string', description: 'What to search for, words as a person would type them.' },
-      engine: { type: 'string', enum: ['deepseek', 'tavily', 'bing', 'sogou', 'baidu', 'google'], description: 'Optional explicit engine; otherwise follows Browser search settings.' },
-      count: { type: 'integer', description: `How many results to return; default ${SEARCH_COUNT_DEFAULT}, max ${SEARCH_COUNT_MAX}.` },
+      query: { type: 'string' },
+      engine: { type: 'string', enum: [...SEARCH_PROVIDERS] },
+      count: { type: 'integer', description: `3–${SEARCH_COUNT_MAX}, default ${SEARCH_COUNT_DEFAULT}.` },
     },
     required: ['query'],
   },
@@ -172,19 +166,16 @@ export const BROWSER_SEARCH_TOOL: ToolSpec = {
 
 export const BROWSER_READ_TOOL: ToolSpec = {
   name: 'browser_read',
-  description:
-    'Read the readable text and links of a page you already opened, by `target`. ' +
-    'Pass `selector` to read one part of the page instead of the whole document. ' +
-    'Text reaching the limit is cut and flagged. `ready` is the document readyState, not proof the ' +
-    'content you want has appeared.',
+  description: 'Read text and links, optionally within a CSS selector. Truncation is flagged.',
   tags: ['read', 'snapshot'],
   parameters: {
     type: 'object',
     additionalProperties: false,
     properties: {
-      target: { type: 'string', description: 'Target id returned by browser_open or browser_tabs.' },
+      target: { type: 'string' },
       selector: { type: 'string', description: 'CSS selector to read inside, for example `main article`.' },
-      maxChars: { type: 'integer', description: `How much text to return; default ${READ_TEXT_DEFAULT}, max ${READ_TEXT_MAX}.` },
+      maxLinks: { type: 'integer', description: '0–20, default 6.' },
+      maxChars: { type: 'integer', description: `200–${READ_TEXT_MAX}, default ${READ_TEXT_DEFAULT}.` },
     },
     required: ['target'],
   },
@@ -192,18 +183,15 @@ export const BROWSER_READ_TOOL: ToolSpec = {
 
 export const BROWSER_JS_TOOL: ToolSpec = {
   name: 'browser_js',
-  description:
-    'Evaluate one JavaScript expression inside the page and return its value. This is the escape hatch when ' +
-    'the other tools do not cover what the page needs. Expressions only: to run several statements, wrap them ' +
-    'yourself as `(async () => { ... })()` and return a value. A thrown error comes back as a failed receipt. ' +
-    'The value must be JSON-serializable; DOM nodes and functions come back as their names.',
+  description: 'Evaluate one JS expression in the page. For statements use (async()=>{ ... })() and return a JSON value.',
   tags: ['act'],
   parameters: {
     type: 'object',
     additionalProperties: false,
     properties: {
-      target: { type: 'string', description: 'Target id returned by browser_open or browser_tabs.' },
-      expression: { type: 'string', description: 'JavaScript expression, for example `document.querySelectorAll("a").length`.' },
+      target: { type: 'string' },
+      expression: { type: 'string' },
+      maxChars: { type: 'integer', description: '200–30000, default 4000.' },
     },
     required: ['target', 'expression'],
   },
@@ -211,20 +199,13 @@ export const BROWSER_JS_TOOL: ToolSpec = {
 
 export const BROWSER_CLICK_TOOL: ToolSpec = {
   name: 'browser_click',
-  description:
-    'Click the first element matching a CSS selector. Default is a JS click, which covers most cases. ' +
-    '`native: true` sends a real mouse event at the element\'s centre: use it when the page ignores a JS click, ' +
-    'when the click should count as a user gesture, or when it should open a file dialog. ' +
-    'A link that opens a new tab (`target=_blank`, which is what search result links are) opens **only** with ' +
-    '`native: true` — a JS click on it does nothing at all. When a click does open a new page, the receipt ' +
-    'names it, with its target id. ' +
-    'Returns what was clicked and the page\'s title and URL right after.',
+  description: 'Click the first CSS match. Use native for new tabs or user gestures. Reports new targets.',
   tags: ['act'],
   parameters: {
     type: 'object',
     additionalProperties: false,
     properties: {
-      target: { type: 'string', description: 'Target id returned by browser_open or browser_tabs.' },
+      target: { type: 'string' },
       selector: { type: 'string', description: 'CSS selector of the element to click.' },
       native: { type: 'boolean', description: 'Send a real mouse event instead of `el.click()`.' },
     },
@@ -234,16 +215,13 @@ export const BROWSER_CLICK_TOOL: ToolSpec = {
 
 export const BROWSER_TYPE_TOOL: ToolSpec = {
   name: 'browser_type',
-  description:
-    'Type a value into an input, textarea, select or contenteditable element, then fire input and change events ' +
-    'so frameworks notice. `submit: true` sends the value and submits: the containing form when there is one, ' +
-    'otherwise an Enter key press on the element.',
+  description: 'Fill input, textarea, select or contenteditable and fire input/change. submit requests form submission or Enter.',
   tags: ['act'],
   parameters: {
     type: 'object',
     additionalProperties: false,
     properties: {
-      target: { type: 'string', description: 'Target id returned by browser_open or browser_tabs.' },
+      target: { type: 'string' },
       selector: { type: 'string', description: 'CSS selector of the field.' },
       value: { type: 'string', description: 'Text to put in, or the option of a select.' },
       submit: { type: 'boolean', description: 'Submit after typing.' },
@@ -254,15 +232,13 @@ export const BROWSER_TYPE_TOOL: ToolSpec = {
 
 export const BROWSER_UPLOAD_TOOL: ToolSpec = {
   name: 'browser_upload',
-  description:
-    'Attach local files to a page\'s file input, bypassing the file dialog. ' +
-    '`files` are absolute paths on this machine — a file in your own workspace is one.',
+  description: 'Attach local files to input[type=file].',
   tags: ['act'],
   parameters: {
     type: 'object',
     additionalProperties: false,
     properties: {
-      target: { type: 'string', description: 'Target id returned by browser_open or browser_tabs.' },
+      target: { type: 'string' },
       selector: { type: 'string', description: 'CSS selector of the `input[type=file]`.' },
       files: { type: 'array', items: { type: 'string' }, description: 'Absolute paths to attach.' },
     },
@@ -272,15 +248,13 @@ export const BROWSER_UPLOAD_TOOL: ToolSpec = {
 
 export const BROWSER_SCROLL_TOOL: ToolSpec = {
   name: 'browser_scroll',
-  description:
-    'Scroll the page. `to: bottom` is the usual one: it loads lazy content, so images and later sections ' +
-    'exist in the DOM afterwards. `y` is the distance for `down` and `up`.',
+  description: 'Scroll the page to reveal lazy content.',
   tags: ['act'],
   parameters: {
     type: 'object',
     additionalProperties: false,
     properties: {
-      target: { type: 'string', description: 'Target id returned by browser_open or browser_tabs.' },
+      target: { type: 'string' },
       to: { type: 'string', enum: ['down', 'up', 'top', 'bottom'], description: 'Where to scroll; default `down`.' },
       y: { type: 'integer', description: 'Pixels for `down` / `up`; default 3000.' },
     },
@@ -290,16 +264,13 @@ export const BROWSER_SCROLL_TOOL: ToolSpec = {
 
 export const BROWSER_SHOT_TOOL: ToolSpec = {
   name: 'browser_shot',
-  description:
-    'Capture one screenshot of the page and attach it to the receipt. The image is the viewport, not the whole ' +
-    'document. Use it when the content is in images, canvas or video, where the readable text comes back empty ' +
-    'or thin — and scroll first if the part you need is further down.',
+  description: 'Attach a viewport screenshot. Scroll first if needed.',
   tags: ['read'],
   parameters: {
     type: 'object',
     additionalProperties: false,
     properties: {
-      target: { type: 'string', description: 'Target id returned by browser_open or browser_tabs.' },
+      target: { type: 'string' },
     },
     required: ['target'],
   },
@@ -307,15 +278,13 @@ export const BROWSER_SHOT_TOOL: ToolSpec = {
 
 export const BROWSER_NAVIGATE_TOOL: ToolSpec = {
   name: 'browser_navigate',
-  description:
-    'Move an existing tab to another address, or go back one entry. Use `browser_open` instead when you want ' +
-    'a second page at the same time. A URL without a scheme gets https:// in front of it.',
+  description: 'Navigate this tab (default HTTPS) or go back.',
   tags: ['act', 'snapshot'],
   parameters: {
     type: 'object',
     additionalProperties: false,
     properties: {
-      target: { type: 'string', description: 'Target id returned by browser_open or browser_tabs.' },
+      target: { type: 'string' },
       url: { type: 'string', description: 'Address to move to.' },
       back: { type: 'boolean', description: 'Go back one entry in this tab\'s history instead.' },
     },
@@ -325,35 +294,20 @@ export const BROWSER_NAVIGATE_TOOL: ToolSpec = {
 
 export const BROWSER_TABS_TOOL: ToolSpec = {
   name: 'browser_tabs',
-  description:
-    'List the pages open in the browser right now, each with its target id. ' +
-    'Entries are marked `mine: true` when you opened them — those are the only ones `browser_close` accepts. ' +
-    'When the browser is the operator\'s own, this also reports what changed since the previous call: the pages ' +
-    'he opened, moved or closed in between, as a net difference (a page he opened and closed in between leaves ' +
-    'no trace, and the browser\'s own pages never appear). ' +
-    'When it is your own instance, there is nobody else browsing in it, so no change section is reported.',
+  description: 'List targets and ownership. Shared browser also reports net changes since last call.',
   tags: ['read', 'snapshot'],
   parameters: { type: 'object', additionalProperties: false, properties: {} },
 };
 
 export const BROWSER_FOCUS_TOOL: ToolSpec = {
   name: 'browser_focus',
-  description:
-    'Bring one of your pages into the operator\'s view: its window is restored if it is minimized or hidden, moved back on screen, and raised above ' +
-    'whatever he is using. Use it when you actually want him to look at something. This is the only tool ' +
-    'that takes over his screen, so reach for it deliberately — your pages work fine, media included, while ' +
-    'they stay off screen, and this interrupts whatever he is doing (his keyboard focus usually stays where ' +
-    'it was, but that is not guaranteed). The receipt tells you the page\'s document.visibilityState ' +
-    'afterwards, which window it raised, and what (if anything) is sitting on top of it — only if that last ' +
-    'part says nothing is in the way can he really see it. When something is in the way (a topmost window ' +
-    'cannot be covered at all) or no window could be identified, do not retry in a loop: browser_shot is the ' +
-    'reliable way to show him instead.',
+  description: 'Show a dedicated window if permitted. May steal focus. Check receipt for obstructions.',
   tags: ['act'],
   parameters: {
     type: 'object',
     additionalProperties: false,
     properties: {
-      target: { type: 'string', description: 'Target id returned by browser_open or browser_tabs.' },
+      target: { type: 'string' },
     },
     required: ['target'],
   },
@@ -361,9 +315,7 @@ export const BROWSER_FOCUS_TOOL: ToolSpec = {
 
 export const BROWSER_CLOSE_TOOL: ToolSpec = {
   name: 'browser_close',
-  description:
-    'Close a page you opened. Pages the operator opened are refused on purpose: closing one loses his state. ' +
-    'Your pages are also closed automatically when they sit idle, so this is for tidying up sooner than that.',
+  description: 'Close only a page you opened.',
   tags: ['act'],
   parameters: {
     type: 'object',
@@ -377,10 +329,7 @@ export const BROWSER_CLOSE_TOOL: ToolSpec = {
 
 export const BROWSER_FIND_URL_TOOL: ToolSpec = {
   name: 'browser_find_url',
-  description:
-    'Search this machine\'s browser bookmarks and history for a URL. Use it when the target is something the ' +
-    'operator has visited — a page he mentions by name, an internal system no search engine can reach. ' +
-    'Keywords are AND-ed and match title and URL. Returns the tool\'s own listing text.',
+  description: 'Search local bookmarks/history. All keywords must match title or URL.',
   tags: ['read', 'snapshot'],
   parameters: {
     type: 'object',
@@ -408,7 +357,8 @@ export class BrowserWorld implements World {
    */
   private readonly own: OwnBrowser | null;
   private host: WorldHost | null = null;
-  private running = false;
+  private idleTimer: NodeJS.Timeout | null = null;
+  private readonly retiring = new Set<string>();
   private state: 'idle' | 'starting' | 'ready' | 'failed' = 'idle';
   private lastError = '';
   /** 连上的浏览器名（`/json/version` 报的，例如 `Chrome/138…`），没有时为配置里的那个。 */
@@ -441,7 +391,6 @@ export class BrowserWorld implements World {
     this.engine = new CdpEngine({
       browser: cfg.browser.trim(),
       ...(this.own ? { fixedPort: cfg.ownBrowserPort } : {}),
-      tabIdleMinutes: cfg.tabIdleMinutes,
     });
     this.video = new BilibiliSession({
       cfg: cfg.video, timezone: opts.timezone,
@@ -464,16 +413,20 @@ export class BrowserWorld implements World {
   /** 模板里的占位符：她操作的是哪个浏览器、是不是她自己的那个、页面在她自己的窗口里还是他的浏览器里。 */
   envPromptVars(): Record<string, string> {
     const own = this.own !== null;
+    const video = this.video.envPromptVars();
     return {
-      ...this.video.envPromptVars(),
+      ...video,
+      'browser.videoGuide': this.opts.cfg.video.enabled
+        ? `B 站 · ${video['bilibiliVideo.state']}，${video['bilibiliVideo.identity']}。同时只观察一页。browser_video_play 开启拼图、字幕和历史弹幕观察，无音频。字幕与弹幕来自视频。暂停或退出停止观察。`
+        : '',
       'browser.videoEnabled': this.opts.cfg.video.enabled ? '已启用' : '已禁用，browser_video_* 工具不可用',
       'browser.label': displayBrowser(this.opts.cfg.browser),
       'browser.kind': own
-        ? '你自己那个专属实例（独立 profile 与调试端口，不带操作员的登录态）'
-        : '操作员日常用的那个浏览器（带着他所有网站的登录态）',
+        ? '专属实例，登录态独立'
+        : '操作员日常浏览器，共享登录态',
       'browser.front': own
-        ? '你开出来的每个页面都在它自己的窗口里，那个窗口停在屏幕外——媒体照样能播，但操作员看不见它'
-        : '你开出来的页面是后台 tab，不打扰他',
+        ? '默认屏幕外独立窗口，媒体可播'
+        : '新页为后台 tab',
     };
   }
 
@@ -508,6 +461,7 @@ export class BrowserWorld implements World {
             { name: 'bilibiliVideo.state', description: '绑定视频页与播放状态。' },
             { name: 'bilibiliVideo.intervalSec', description: '最短观察间隔，秒。' },
             { name: 'bilibiliVideo.stallSec', description: '卡顿判据，秒。' },
+            { name: 'browser.videoGuide', description: '启用时显示 B 站状态、身份与观察说明。' },
             { name: 'browser.videoEnabled', description: 'B 站视频模块是否启用。' },
             { name: 'browser.kind', description: '那是她自己的实例，还是操作员日常那个。' },
           ],
@@ -519,7 +473,10 @@ export class BrowserWorld implements World {
   async start(host: WorldHost): Promise<void> {
     this.searchService.start();
     this.host = host;
-    this.running = true;
+    this.idleTimer ??= setInterval(() => this.sweepIdle(true), 60_000);
+    this.idleTimer.unref();
+    this.state = 'starting';
+    this.lastError = '';
     if (this.opts.cfg.video.enabled) await this.video.start(host);
     const log = host.log.child(this.id);
     try {
@@ -549,25 +506,30 @@ export class BrowserWorld implements World {
       this.browserLabel = this.engine.browserLabel;
       this.state = 'ready';
       log.info('浏览器已就绪', { port: this.engine.browserPort, browser: this.browserLabel });
-      await this.emit(
-        'browser.ready',
-        `浏览器已就绪（${this.browserLabel || displayBrowser(this.opts.cfg.browser)} · 调试口 127.0.0.1:${this.engine.browserPort}）。`,
-      );
+      if (this.opts.cfg.emitReadyEvent !== false) {
+        await this.emit(
+          'browser.ready',
+          `浏览器已就绪（${this.browserLabel || displayBrowser(this.opts.cfg.browser)} · 调试口 127.0.0.1:${this.engine.browserPort}）。`,
+        );
+      }
     } catch (err) {
       this.state = 'failed';
       this.lastError = describe(err);
       log.error('启动 Browser World 时出错', err);
+      await this.emit('browser.down', '浏览器启动失败：' + this.lastError);
     }
   }
 
   async stop(): Promise<void> {
     this.searchService.stop();
-    this.running = false;
+    if (this.idleTimer) clearInterval(this.idleTimer);
+    this.idleTimer = null;
     await this.video.stop();
     await this.engine.stop(); // 顺手关掉引擎建出来的那批页面；操作员与她的窗口不受影响
     this.own?.stop(); // 同理：复用的那个实例不动它
     this.state = 'idle';
     this.host = null;
+    this.mine.clear();
     this.seen.clear();
     this.seenAt = 0;
     this.recoveryTried = false;
@@ -597,7 +559,7 @@ export class BrowserWorld implements World {
     for (const [targetId, page] of [...this.seen]) {
       if (present.has(targetId)) continue;
       this.seen.delete(targetId);
-      if (first || this.mine.has(targetId) || INTERNAL_URL.test(page.url)) continue;
+      if (this.mine.delete(targetId) || first || INTERNAL_URL.test(page.url)) continue;
       changes.push({ kind: 'closed', label: labelOf(page) });
     }
     const sinceMs = this.seenAt === 0 ? 0 : Date.now() - this.seenAt;
@@ -672,14 +634,11 @@ export class BrowserWorld implements World {
    * 页面在一个自己窗口里就足以让它是 `visible`、媒体照播，而且不抬窗口、不抢焦点。
    * 建不成时退回后台 tab（她仍然能读页，只是媒体播不了），并在回执里说明——别让一次失败变成没手可用。
    */
-  private async newPage(
-    url: string,
-    timeoutMs: number,
-    ctx: ToolCallContext,
-  ): Promise<{ targetId: string; note: string }> {
+  private async newPage(): Promise<{ targetId: string; note: string }> {
+    const timeoutMs = this.timeout();
     if (this.own) {
       try {
-        const { targetId } = await createWindow(this.opts.cfg.ownBrowserPort, url, Math.min(timeoutMs, 5000));
+        const { targetId } = await createWindow(this.opts.cfg.ownBrowserPort, 'about:blank', Math.min(timeoutMs, 5000));
         return { targetId, note: '' };
       } catch (err) {
         const targetId = await this.engine.openBlank(timeoutMs);
@@ -713,27 +672,23 @@ export class BrowserWorld implements World {
   private touch(targetId: string): void {
     if (!this.mine.has(targetId)) return;
     this.mine.set(targetId, Date.now());
-    // 引擎建出来的那批页面（后台 tab）另有一本闲置账（引擎的定时回收），在这里一起刷。
-    this.engine.touch(targetId);
   }
 
-  /**
-   * 闲置回收：她开的页面闲置超过 `tabIdleMinutes` 就关掉。
-   *
-   * 引擎那边还有一个 60 秒一扫的定时器管它自己建出来的后台 tab（与当年 proxy 的行为一致）；
-   * 这里这份是「每次工具调用顺便扫一眼」，不挂定时器——与这个 World「不定时看任何东西」一致。
-   * 两边的时间戳都是 `touch()` 在刷，口径相同；关的是同一批页面，谁先到谁关。
-   */
-  private sweepIdle(): void {
+  /** 定时器只收后台 tab，工具调用也收独立窗口。两条路径共用归属、观看保护与重试逻辑。 */
+  private sweepIdle(backgroundOnly = false): void {
+    if (!this.engine.connected) return;
     const limit = Math.max(1, Math.round(this.opts.cfg.tabIdleMinutes * 60_000));
     const now = Date.now();
-    for (const [target, usedAt] of [...this.mine]) {
-      if (this.video.protects(target) || now - usedAt < limit) continue;
-      this.mine.delete(target);
-      this.seen.delete(target);
-      void this.video.mutateTarget(target, () => this.engine.close(target, 5000)).catch(() => {
-        // 关不成就算了：下次调用还会再试一遍
-      });
+    for (const [target, usedAt] of this.mine) {
+      if (backgroundOnly && !this.engine.isBackgroundTab(target)) continue;
+      if (now - usedAt < limit || this.retiring.has(target) || this.video.protects(target)) continue;
+      this.retiring.add(target);
+      void this.video.mutateTarget(target, () => this.engine.close(target, 5000)).then(() => {
+        this.mine.delete(target);
+        this.seen.delete(target);
+      }).catch(() => {
+        // 失败时保留归属，下一轮再试。
+      }).finally(() => this.retiring.delete(target));
     }
   }
 
@@ -754,7 +709,7 @@ export class BrowserWorld implements World {
    * 的口径一致），免得浏览器起不来时每次调用都去 spawn 一遍。
    */
   private async ensureReady(): Promise<string | null> {
-    this.sweepIdle(); // 顺手把她闲置的页面收掉（不挂定时器）；注意要在"已就绪就早退"之前
+    this.sweepIdle();
     if (this.state === 'ready' && this.engine.connected) return null;
     const settle = (): string | null => {
       this.state = 'ready';
@@ -787,30 +742,29 @@ export class BrowserWorld implements World {
 
   tools(): ToolDef[] {
     const defs: ToolDef[] = [
-      this.openTool(),
-      this.searchTool(),
-      { ...BROWSER_FETCH_TOOL, handler: (args, ctx) => this.searchService.fetchPage(args, ctx) },
-      this.readTool(),
-      this.jsTool(),
-      this.clickTool(),
-      this.typeTool(),
-      this.uploadTool(),
-      this.scrollTool(),
-      this.shotTool(),
-      this.navigateTool(),
-      this.tabsTool(),
-      this.focusTool(),
-      this.closeTool(),
-      this.findUrlTool(),
+      { ...BROWSER_OPEN_TOOL, handler: this.open.bind(this) },
+      { ...BROWSER_SEARCH_TOOL, handler: this.search.bind(this) },
+      { ...BROWSER_FETCH_TOOL, handler: this.searchService.fetchPage.bind(this.searchService) },
+      { ...BROWSER_READ_TOOL, handler: this.read.bind(this) },
+      { ...BROWSER_JS_TOOL, handler: this.js.bind(this) },
+      { ...BROWSER_CLICK_TOOL, handler: this.click.bind(this) },
+      { ...BROWSER_TYPE_TOOL, handler: this.type.bind(this) },
+      { ...BROWSER_UPLOAD_TOOL, handler: this.upload.bind(this) },
+      { ...BROWSER_SCROLL_TOOL, handler: this.scroll.bind(this) },
+      { ...BROWSER_SHOT_TOOL, handler: this.shot.bind(this) },
+      { ...BROWSER_NAVIGATE_TOOL, handler: this.navigate.bind(this) },
+      { ...BROWSER_TABS_TOOL, handler: this.tabs.bind(this) },
+      { ...BROWSER_FOCUS_TOOL, handler: args => this.focus(args) },
+      { ...BROWSER_CLOSE_TOOL, handler: this.close.bind(this) },
+      { ...BROWSER_FIND_URL_TOOL, handler: this.findUrl.bind(this) },
     ];
-    // 一处挂钩：任何带 target 的调用都算"刚用过这个页面"。闲置回收（sweepIdle 与引擎的定时器）
-    // 都靠这个时间戳。
+    // 带 target 的调用刷新闲置时间。
     if (this.opts.cfg.video.enabled) defs.push(...this.video.tools());
     return defs.map((def) => ({
       ...def,
       handler: async (args, ctx) => {
         const target = str(args.target);
-        if (target) this.touch(target);
+        if (target && def.name !== 'browser_video_open') this.touch(target);
         if (target && (def.name === 'browser_navigate' || def.name === 'browser_close')) {
           if (def.name === 'browser_close' && !this.mine.has(target)) return def.handler(args, ctx);
           return this.video.mutateTarget(target, () => def.handler(args, ctx));
@@ -818,79 +772,6 @@ export class BrowserWorld implements World {
         return def.handler(args, ctx);
       },
     }));
-  }
-
-  private openTool(): ToolDef {
-    return { ...BROWSER_OPEN_TOOL, handler: async (args, ctx) => this.open(args, ctx) };
-  }
-
-  /**
-   * 搜索：把关键词变成一批**地址**。
-   *
-   * 2026-10-12 加这一条，起因是她的原话：「浏览器给我的是打开这个地址、读正文，没有『搜』这一步，
-   * 主题一模糊我就只剩猜域名、翻站内导航两条路。」所以这个工具回的不是一个页面正文，
-   * 而是**能继续开的候选地址**——她拿到地址就用 `browser_open` 开，不点结果页上的链接。
-   * 为什么不点：结果链接都是 `target=_blank`，程序化点击（`browser_click` 默认那条）开不出新页面，
-   * 6 里量到过「JS 点击 → 新页面 0 个，真鼠标 → 1 个」；按地址开没有这一层。
-   */
-  private searchTool(): ToolDef {
-    return { ...BROWSER_SEARCH_TOOL, handler: async (args, ctx) => this.search(args, ctx) };
-  }
-
-  private readTool(): ToolDef {
-    return { ...BROWSER_READ_TOOL, handler: async (args, ctx) => this.read(args, ctx) };
-  }
-
-  private jsTool(): ToolDef {
-    return { ...BROWSER_JS_TOOL, handler: async (args, ctx) => this.js(args, ctx) };
-  }
-
-  private clickTool(): ToolDef {
-    return { ...BROWSER_CLICK_TOOL, handler: async (args, ctx) => this.click(args, ctx) };
-  }
-
-  private typeTool(): ToolDef {
-    return { ...BROWSER_TYPE_TOOL, handler: async (args, ctx) => this.type(args, ctx) };
-  }
-
-  private uploadTool(): ToolDef {
-    return { ...BROWSER_UPLOAD_TOOL, handler: async (args, ctx) => this.upload(args, ctx) };
-  }
-
-  private scrollTool(): ToolDef {
-    return { ...BROWSER_SCROLL_TOOL, handler: async (args, ctx) => this.scroll(args, ctx) };
-  }
-
-  private shotTool(): ToolDef {
-    return { ...BROWSER_SHOT_TOOL, handler: async (args, ctx) => this.shot(args, ctx) };
-  }
-
-  private navigateTool(): ToolDef {
-    return { ...BROWSER_NAVIGATE_TOOL, handler: async (args, ctx) => this.navigate(args, ctx) };
-  }
-
-  private tabsTool(): ToolDef {
-    return { ...BROWSER_TABS_TOOL, handler: async () => this.tabs() };
-  }
-
-  /**
-   * 把一个页面**搬到操作员眼前**（窗口从屏幕外搬回来 + 激活 + 抬到别人窗口之上）。
-   *
-   * 这不是"让页面能播"——量到过：页面在她自己的窗口里就是可见的、媒体照播，**不需要抬窗口、也不需要
-   * 抢焦点**。它的语义是"她想让操作员看某样东西"，所以只在真的想让他看时用：它会把他的屏幕占住。
-   * 回执里带**抬完之后量到的真实相对位置**：抬不成、或被独占全屏的程序挡着时会直说，别让她以为
-   * "搬过去了"就等于"他看见了"（2026-10-01 之前就是这么栽的）。
-   */
-  private focusTool(): ToolDef {
-    return { ...BROWSER_FOCUS_TOOL, handler: async (args) => this.focus(args) };
-  }
-
-  private closeTool(): ToolDef {
-    return { ...BROWSER_CLOSE_TOOL, handler: async (args, ctx) => this.close(args, ctx) };
-  }
-
-  private findUrlTool(): ToolDef {
-    return { ...BROWSER_FIND_URL_TOOL, handler: async (args, ctx) => this.findUrl(args, ctx) };
   }
 
   // ——— 工具实现 ———
@@ -907,7 +788,7 @@ export class BrowserWorld implements World {
     let targetId: string;
     let openNote = '';
     try {
-      const created = await this.newPage('about:blank', this.timeout(), ctx);
+      const created = await this.newPage();
       targetId = created.targetId;
       openNote = created.note;
     } catch (err) {
@@ -921,11 +802,11 @@ export class BrowserWorld implements World {
       await this.engine.navigate(targetId, withScheme(raw), this.navTimeout());
     } catch (err) {
       const told = this.explain(err, '导航', 'nav');
-      const page = await this.dump(targetId, null, OPEN_TEXT_MAX, ctx, NAV_FAILED_DUMP_MS);
+      const page = this.engine.connected ? await this.dump(targetId, null, 600, ctx, NAV_FAILED_DUMP_MS) : null;
       return fail(
         `${told}\n` +
-          `target: ${targetId} 这个页面还开着（多半是那个站点的问题）：你稍后可以再 browser_read 一次，或 browser_close 关掉它。` +
-          (page.ok ? `\n它此刻显示的是：\n${renderPage(page.page, OPEN_TEXT_MAX)}` : ''),
+          `target: ${targetId} 可用 browser_read 重读或 browser_close 关闭。` +
+          (page?.ok ? `\n${renderPage(page.page, 600, 0)}` : ''),
       );
     }
 
@@ -940,7 +821,7 @@ export class BrowserWorld implements World {
 
   /**
    * 搜索的实现：开结果页（和 `open` 同一条路：先建页认下来，再导航），
-   * 然后注入抽取函数，把结果整理成一批地址。抽不到就把整页正文交回去——别让她空手。
+   * 然后注入抽取函数，把结果整理成一批地址。抽不到就给正文摘录——别让她空手。
    */
   private async search(args: Record<string, unknown>, ctx: ToolCallContext): Promise<ToolOutcome> {
     return this.searchService.search(args, ctx, (engine, searchCtx) => this.searchPage(args, engine, searchCtx));
@@ -956,7 +837,7 @@ export class BrowserWorld implements World {
     let targetId: string;
     let openNote = '';
     try {
-      const created = await this.newPage('about:blank', this.timeout(), ctx);
+      const created = await this.newPage();
       targetId = created.targetId;
       openNote = created.note;
     } catch (err) {
@@ -969,7 +850,7 @@ export class BrowserWorld implements World {
     } catch (err) {
       return fail(
         `${this.explain(err, '打开搜索结果页', 'nav')}\n` +
-          `target: ${targetId} 这个页面还开着：你可以稍后 browser_read 一次，或 browser_close 关掉它。`,
+          `target: ${targetId} 可重读或关闭。`,
       );
     }
 
@@ -978,7 +859,7 @@ export class BrowserWorld implements World {
       const result = await this.engine.evaluate(targetId, searchExpression(engine, count), this.timeout());
       harvested = result.ok ? result.value : null;
     } catch {
-      // 抽取这一发没回话不算失败：下面会退回整页正文。
+      // 抽取这一发没回话不算失败：下面会退回正文摘录。
       harvested = null;
     }
     const harvest = normalizeHarvest(harvested, engine);
@@ -991,9 +872,10 @@ export class BrowserWorld implements World {
       };
     }
 
-    // 抽取没命中（引擎换了结构、或者它给了验证页）：退回整页正文，并说明这是退路。
+    // 抽取没命中（引擎换了结构、或者它给了验证页）：退回正文摘录，并说明这是退路。
     const empty = harvest ?? { anchors: 0, hits: [], title: '', url: searchUrl(engine, query) };
-    const page = await this.dump(targetId, null, OPEN_TEXT_MAX, ctx);
+    // 多读一字，以便渲染时标记省略。
+    const page = await this.dump(targetId, null, SEARCH_FALLBACK_MAX + 1, ctx);
     return {
       text: [
         renderSearch(engine, query, empty, { target: targetId, fallbackText: page.ok ? page.page.text : '' }),
@@ -1014,7 +896,7 @@ export class BrowserWorld implements World {
     const maxChars = clampInt(args.maxChars, READ_TEXT_DEFAULT, 200, READ_TEXT_MAX);
     const page = await this.dump(target, selector, maxChars, ctx);
     if (!page.ok) return fail(page.text);
-    return { text: renderPage(page.page, maxChars) };
+    return { text: renderPage(page.page, maxChars, clampInt(args.maxLinks, LINKS_SHOWN, 0, 20)) };
   }
 
   private async js(args: Record<string, unknown>, ctx: ToolCallContext): Promise<ToolOutcome> {
@@ -1032,7 +914,7 @@ export class BrowserWorld implements World {
       return fail(this.explain(err, 'eval'));
     }
     if (!result.ok) return fail(`页面里那句 JS 抛了错：\n${truncate(result.error, 2000)}`);
-    return { text: `页面里求值的结果：\n${renderValue(result.value, JS_VALUE_MAX)}` };
+    return { text: `页面里求值的结果：\n${renderValue(result.value, clampInt(args.maxChars, READ_TEXT_DEFAULT, 200, JS_VALUE_MAX))}` };
   }
 
   private async click(args: Record<string, unknown>, ctx: ToolCallContext): Promise<ToolOutcome> {
@@ -1052,7 +934,7 @@ export class BrowserWorld implements World {
       const clicked = await this.engine.click(target, selector, native, this.timeout());
       const info = await this.engine.info(target, this.timeout()).catch(() => null);
       const head = `已点击 ${native ? '（真实鼠标）' : ''}：${clicked.tag}${clicked.text ? ` 「${truncate(clicked.text, 80)}」` : ''}`;
-      const tail = info ? `点击后此刻：${info.title || '(无标题)'} · ${info.url}（${info.ready}）` : null;
+      const tail = info ? `点击后此刻：${truncate(info.title, 150) || '(无标题)'} · ${displayUrl(info.url)}（${info.ready}）` : null;
       const opened = await this.openedByClick(before);
       return { text: [head, tail, ...opened].filter((line): line is string => line !== null).join('\n') };
     } catch (err) {
@@ -1075,15 +957,14 @@ export class BrowserWorld implements World {
     const lines: string[] = [];
     for (const page of fresh) {
       if (this.own) this.mine.set(page.targetId, Date.now());
-      const label = `${page.title || '(无标题)'} · ${page.url}\ntarget: ${page.targetId}`;
+      const label = `${truncate(page.title, 150) || '(无标题)'} · ${displayUrl(page.url)}\ntarget: ${page.targetId}`;
       lines.push(`点击开出了一张新页面（${label}）`);
     }
     if (lines.length === 0) return lines;
     lines.push(
       this.own
-        ? '（那是你自己那个实例里的窗口，已经记成我开的：能 browser_read、能 browser_close，闲置也会被收掉。）'
-        : '（他那个浏览器里新开的页面没有登记成我开的：不动它——两次快照之间也可能有他自己开的东西。' +
-          '要读它就用 browser_open 按地址打开。）',
+        ? '已经记成我开的，可关闭。'
+        : '可能由操作员打开，没有登记成我开的。',
     );
     return lines;
   }
@@ -1091,7 +972,8 @@ export class BrowserWorld implements World {
   private async type(args: Record<string, unknown>, ctx: ToolCallContext): Promise<ToolOutcome> {
     const target = str(args.target);
     const selector = str(args.selector);
-    const value = typeof args.value === 'string' ? args.value : '';
+    if (typeof args.value !== 'string') return fail('value 必须是字符串，清空请传空串。');
+    const value = args.value;
     if (!target) return fail('target 是空的：给 browser_open 或 browser_tabs 回的那个 target。');
     if (!selector) return fail('selector 是空的：给一个 CSS 选择器。');
     const notReady = await this.ensureReady();
@@ -1108,14 +990,13 @@ export class BrowserWorld implements World {
       return fail(this.explain(err, 'type'));
     }
     if (!result.ok) return fail(`页面里那句 JS 抛了错：\n${truncate(result.error, 2000)}`);
-    const outcome = result.value as { ok?: unknown; error?: unknown; applied?: unknown; value?: unknown; submitted?: unknown };
+    const outcome = result.value as { ok?: unknown; error?: unknown; applied?: unknown; submitted?: unknown };
     if (!outcome || outcome.ok !== true) {
       return fail(`没填进去：${typeof outcome?.error === 'string' ? outcome.error : '页面上没有这个元素'}`);
     }
     const applied = typeof outcome.applied === 'string' ? outcome.applied : '';
-    const current = typeof outcome.value === 'string' ? outcome.value : '';
-    const submitted = typeof outcome.submitted === 'string' ? `，已提交（${outcome.submitted}）` : '';
-    return { text: `已填入（${applied}）：${truncate(current, 200)}${submitted}` };
+    const submitted = typeof outcome.submitted === 'string' ? `，已请求提交（${outcome.submitted}）` : '';
+    return { text: `已填入（${applied}）${submitted}` };
   }
 
   private async upload(args: Record<string, unknown>, ctx: ToolCallContext): Promise<ToolOutcome> {
@@ -1130,7 +1011,7 @@ export class BrowserWorld implements World {
 
     try {
       const count = await this.engine.setFiles(target, selector, files, this.timeout());
-      return { text: `已给 ${selector} 挂上 ${count} 个文件：${files.join('、')}` };
+      return { text: `已给 ${selector} 挂上 ${count} 个文件。` };
     } catch (err) {
       return fail(this.explain(err, 'upload'));
     }
@@ -1161,7 +1042,7 @@ export class BrowserWorld implements World {
     try {
       const bytes = await this.engine.screenshot(target, this.timeout());
       const info = await this.engine.info(target, this.timeout()).catch(() => null);
-      const where = info ? `${info.title || '(无标题)'} · ${info.url}` : `target ${target}`;
+      const where = info ? `${truncate(info.title, 150) || '(无标题)'} · ${displayUrl(info.url)}` : `target ${target}`;
       return {
         text: `截图：${where}\n这是视口那一屏，不是整页；要看更下面的内容先 browser_scroll。`,
         blobs: [
@@ -1191,7 +1072,7 @@ export class BrowserWorld implements World {
       if (back) await this.engine.back(target, this.navTimeout());
       else await this.engine.navigate(target, withScheme(url), this.navTimeout());
       const info = await this.engine.info(target, this.timeout()).catch(() => null);
-      const where = info ? `${info.title || '(无标题)'} · ${info.url}（${info.ready}）` : '页面已响应';
+      const where = info ? `${truncate(info.title, 150) || '(无标题)'} · ${displayUrl(info.url)}（${info.ready}）` : '页面已响应';
       return { text: `${back ? '已后退' : '已导航'}：${where}` };
     } catch (err) {
       return fail(this.explain(err, '导航', 'nav'));
@@ -1208,6 +1089,7 @@ export class BrowserWorld implements World {
       return fail(this.explain(err, 'tabs'));
     }
     const { changes, sinceMs } = this.collectChanges(targets);
+
     // 专属实例里没有"别人"在浏览：变化段报的是她自己的页面，没有意义，索性不报。
     const own = this.own !== null;
     const head = targets.length === 0
@@ -1219,7 +1101,7 @@ export class BrowserWorld implements World {
         : `浏览器里现在有 ${targets.length} 个页面：`;
     const lines = targets.map((target) => {
       const mine = this.mine.has(target.targetId) ? '（我开的）' : '';
-      return `- ${target.title || '(无标题)'}${mine}\n  ${target.url}\n  target: ${target.targetId}`;
+      return `- ${truncate(target.title, 100) || '(无标题)'}${mine} · ${displayUrl(target.url)} · target: ${target.targetId}`;
     });
     return {
       text: [head, ...lines, own ? '' : renderChanges(changes, sinceMs)]
@@ -1342,7 +1224,9 @@ export class BrowserWorld implements World {
    */
   private explain(err: unknown, what: string, step: 'plain' | 'nav' = 'plain'): string {
     if (!(err instanceof EngineError)) return `${what} 没成功：${describe(err)}`;
-    const kind: EngineFailureKind | 'nav' = step === 'nav' ? 'nav' : classifyEngineError(err);
+    const failure = classifyEngineError(err);
+    const kind = step === 'nav' && (failure === 'command-timeout' || (failure === 'relay' && !err.message.includes('页面不存在')))
+      ? 'nav' : failure;
     const tail =
       kind === 'unreachable' || kind === 'not-connected'
         ? ` ${this.connectHint()}`
@@ -1357,15 +1241,20 @@ export class BrowserWorld implements World {
 
 // ——— 模块级小工具 ———
 
-function renderPage(page: PageDump, maxChars: number): string {
-  const head = `页面：${page.title || '(无标题)'}\n地址：${page.url}（${page.ready}）`;
+/** 内联资源可能是整张图片；保留 target，避免把数据本身塞进文本回执。 */
+function displayUrl(url: string): string {
+  return /^data:/i.test(url) ? 'data:（内联内容省略）' : truncate(url, 2048);
+}
+
+function renderPage(page: PageDump, maxChars: number, maxLinks = LINKS_SHOWN): string {
+  const head = `页面：${truncate(page.title, 150) || '(无标题)'}\n地址：${displayUrl(page.url)}（${page.ready}）`;
   const body = page.text
-    ? `正文${page.truncated ? `（被截到 ${maxChars} 字，要更多就再读一次并指定选择器）` : ''}：\n${page.text}`
-    : '正文是空的：这一页的内容大概都在图片、画布或视频里，用 browser_shot 看一眼。';
-  const links = page.links.length > 0
-    ? `链接（${page.links.length} 条）：\n${page.links
-        .slice(0, LINKS_SHOWN)
-        .map((link) => `- ${truncate(link.text, 60)} → ${link.url}`)
+    ? `正文${page.truncated ? `（已截断至 ${maxChars} 字，可按 selector 补读）` : ''}：\n${page.text}`
+    : '正文是空的，可用 browser_shot。';
+  const links = maxLinks > 0 && page.links.length > 0
+    ? `链接${page.links.length > maxLinks ? '（仅前 ' + maxLinks + ' 条）' : ''}：\n${page.links
+        .slice(0, maxLinks)
+        .map((link) => `- ${truncate(link.text, 60)} → ${displayUrl(link.url)}`)
         .join('\n')}`
     : '';
   return [head, body, links].filter((part) => part !== '').join('\n');
@@ -1393,7 +1282,7 @@ function renderValue(value: unknown, maxChars: number): string {
   if (typeof value === 'string') return truncate(value, maxChars);
   if (value === undefined) return '(undefined)';
   try {
-    return truncate(JSON.stringify(value, null, 2) ?? String(value), maxChars);
+    return truncate(JSON.stringify(value) ?? String(value), maxChars);
   } catch {
     return truncate(String(value), maxChars);
   }
@@ -1401,6 +1290,7 @@ function renderValue(value: unknown, maxChars: number): string {
 
 function isLink(item: unknown): item is { text: string; url: string } {
   return typeof item === 'object' && item !== null
+    && typeof (item as { text?: unknown }).text === 'string'
     && typeof (item as { url?: unknown }).url === 'string';
 }
 

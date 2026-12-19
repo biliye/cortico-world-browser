@@ -56,10 +56,24 @@ describe('搜索路由与协议', () => {
   it('升级保留旧默认引擎；新排序去重并补全引擎', async () => {
     cfg.search.order = '';
     cfg.searchEngine = 'sogou';
-    expect(providerOrder('tavily,tavily,bad', 'bing')).toEqual(['tavily', 'deepseek', 'bing', 'sogou', 'baidu']);
+    expect(providerOrder('tavily,tavily,bad', 'bing')).toEqual(['tavily', 'deepseek', 'bing', 'sogou', 'baidu', 'google']);
     const out = await service.search({ query: 'report' }, ctx(), page);
     expect(out.text).toContain('(sogou)');
     expect(pages).toEqual(['sogou']); expect(calls).toHaveLength(0);
+  });
+
+  it('旧配置不向新增引擎转发查询，启用后可以显式或按排序使用 Google', async () => {
+    Reflect.deleteProperty(cfg.search, 'google');
+    Reflect.deleteProperty(cfg.search, 'tavily');
+    expect(service.state().tavilySearchDepth).toBe('basic');
+    expect(service.state().enabled.google).toBe(false);
+    expect((await service.search({query:'x', engine:'google'}, ctx(), page)).failed).toBe(true);
+    cfg.search.google = {enabled:true};
+    cfg.search.order = 'google,bing';
+    await service.search({query:'x'}, ctx(), page);
+    await service.search({query:'x', engine:'google'}, ctx(), page);
+    expect(pages).toEqual(['google','google']);
+    expect(calls).toHaveLength(0);
   });
 
   it('DeepSeek 不依赖浏览器可用，输出来源与长摘要', async () => {

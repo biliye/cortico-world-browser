@@ -161,7 +161,6 @@ if (own) {
 const engine = new CdpEngine({
   browser,
   ...(own ? { fixedPort: cdpPort } : {}),
-  tabIdleMinutes: 15,
 });
 
 console.log(own ? `引擎直连她的实例（127.0.0.1:${cdpPort}）` : `引擎按配置发现 ${browser} 的调试口`);

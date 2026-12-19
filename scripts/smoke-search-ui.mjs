@@ -16,7 +16,7 @@ const built = await build({
     import bundle from './src/webui/client.ts';
     const controller = new AbortController();
     const memo = {get: (_, fallback) => fallback, set: () => {}};
-    const state = {order:['bing','deepseek','tavily','sogou','baidu'], enabled:{deepseek:true,tavily:true,bing:true,sogou:true,baidu:true}, configured:{deepseek:false,tavily:false}, fallbackEnabled:false, tavilySearchDepth:'basic'};
+    const state = {order:['bing','deepseek','tavily','sogou','baidu','google'], enabled:{deepseek:true,tavily:true,bing:true,sogou:true,baidu:true,google:false}, configured:{deepseek:false,tavily:false}, fallbackEnabled:false, tavilySearchDepth:'basic'};
     const fixture = window.fixture = {state, saved:[], keys:[], reject:false, guard:null, owned:[]};
     const ctx = {
       root:document.querySelector('main'), signal:controller.signal, memo,
@@ -68,6 +68,8 @@ try {
   await page.waitForFunction(() => window.ready);
   const order = () => page.$$eval('[aria-label="搜索引擎优先级"] .check', els => els.map(el => el.textContent));
   assert((await order())[0].includes('Bing'));
+  assert((await order()).at(-1).includes('Google'));
+  await page.$$eval('[aria-label="搜索引擎优先级"] input', els => els.at(-1).click());
   await page.click('[aria-label="上移 DeepSeek"]');
   assert((await order())[0].includes('DeepSeek'));
   // Exercise HTML drag events, including the order sent to the host.
@@ -88,8 +90,9 @@ try {
   await clickText('保存搜索设置');
   await page.waitForFunction(() => window.fixture.saved.length === 1);
   const saved = await page.evaluate(() => window.fixture.saved[0]);
+  assert.equal(saved.values['worlds.browser.search.google.enabled'], true);
   assert.equal(saved.group, 'world:browser:search');
-  assert.equal(saved.values['worlds.browser.search.order'], 'tavily,deepseek,bing,sogou,baidu');
+  assert.equal(saved.values['worlds.browser.search.order'], 'tavily,deepseek,bing,sogou,baidu,google');
   assert.equal(saved.values['worlds.browser.search.tavily.enabled'], false);
   assert.equal(saved.values['worlds.browser.search.fallbackEnabled'], true);
   assert.equal(saved.values['worlds.browser.search.tavily.searchDepth'], 'advanced');

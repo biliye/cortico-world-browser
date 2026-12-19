@@ -115,12 +115,11 @@ export function pickProfileHolders(rows: readonly ChromeProcessRow[], profileDir
   if (needle === '') return [];
   return rows.filter((row) => {
     const commandLine = row.commandLine.toLowerCase().replace(/\//g, '\\');
-    return !commandLine.includes('--type=') && commandLine.includes('--user-data-dir=') && commandLine.includes(needle);
+    if (/(?:^|\s)"?--type=/.test(commandLine)) return false;
+    // 只比对完整的参数值，避免把同名前缀的另一个 profile 识别成待清理进程。
+    const match = /(?:^|\s)(?:"--user-data-dir=([^"]+)"|--user-data-dir="([^"]+)"|--user-data-dir=([^"]+?)(?=\s+--|$))/.exec(commandLine);
+    return !!match && normalizeWinPath(match[1] ?? match[2] ?? match[3]) === needle;
   });
-}
-
-function hasDebugPort(commandLine: string, port: number): boolean {
-  return new RegExp(`--remote-debugging-port=${port}(?!\\d)`).test(commandLine);
 }
 
 /** 操作员日常那个 profile 的默认位置；万一 ownBrowserHome 指到这里，绝不代他杀进程。 */
@@ -289,6 +288,9 @@ export class OwnBrowser {
       });
       child.unref(); // 别跟着本进程的退出走：World 重启时它应该还在，下次探活就能复用
       this.child = child;
+      child.once('exit', () => {
+        if (this.child === child) this.child = null;
+      });
       log.info('已拉起她的浏览器', { exe, cdpPort: this.opts.cdpPort, home: this.opts.home });
     } catch (err) {
       return `拉不起浏览器：${describe(err)}`;
@@ -320,7 +322,7 @@ export class OwnBrowser {
    * 9223 永远等不到，而报错文案却把人往 ownBrowserExe/ownBrowserHome 上引。那个进程是她这个
    * 专属实例的（不是操作员日常那个浏览器），结束它再拉起才是对的。
    *
-   * 只认主进程（子进程带 `--type=`），且只动没带**本 World 调试口**的那些：上一次启动可能还在
+   * 只认主进程（子进程带 `--type=`），且只动没带调试端口或管道的那些：上一次启动可能还在
    * 开端口，带了口子的进程留给它自己起完。
    */
   private async clearStaleProfileHolders(log: Logger): Promise<void> {
@@ -328,7 +330,7 @@ export class OwnBrowser {
     const profileDir = chromeProfileDir(this.opts.home);
     if (isDefaultChromeProfile(profileDir)) return;
     const holders = pickProfileHolders(await listChromeProcesses(), profileDir);
-    const stale = holders.filter((row) => !hasDebugPort(row.commandLine, this.opts.cdpPort));
+    const stale = holders.filter((row) => !/--remote-debugging-(?:port|pipe)\b/i.test(row.commandLine));
     if (stale.length === 0) return;
     log.warn?.('她的 profile 被一个没带调试口的 Chrome 占着：先结束它再拉起', {
       pids: stale.map((row) => row.pid),

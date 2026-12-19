@@ -6,11 +6,11 @@ import { SEARCH_CONFIG_GROUP, SEARCH_DEFAULTS, SEARCH_LABELS, SEARCH_PROVIDERS, 
 
 export const BROWSER_FETCH_TOOL: ToolSpec = {
   name: 'browser_fetch', tags: ['read', 'snapshot'],
-  description: 'Fetch a public HTTP/HTTPS page as Markdown using DeepSeek or Tavily. Uses configured engine order and optional failure fallback. Does not open a tab or use browser cookies. Use browser_open/browser_read for login, interaction or JavaScript-rendered pages. Reports the actual provider and truncation.',
+  description: 'Fetch public Markdown via API without browser cookies or JS. Explicit engine disables fallback.',
   parameters: { type: 'object', additionalProperties: false, required: ['url'], properties: {
     url: { type: 'string', description: 'Complete HTTP/HTTPS URL, without credentials.' },
     engine: { type: 'string', enum: ['deepseek', 'tavily'], description: 'Explicit choice disables automatic fallback for this call.' },
-    maxChars: { type: 'integer', description: 'Maximum body characters, default 8000, between 200 and 40000.' },
+    maxChars: { type: 'integer', description: 'Maximum body characters, default 4000, between 200 and 40000.' },
   } },
 };
 
@@ -49,10 +49,10 @@ export class BrowserSearchService {
     const search = cfg.search;
     const legacy = isSearchEngineId(cfg.searchEngine) ? cfg.searchEngine : 'bing';
     return {
-      order: providerOrder(search.order, legacy),
+      order: providerOrder(search.order ?? '', legacy),
       enabled: Object.fromEntries(SEARCH_PROVIDERS.map(id => [id, search[id]?.enabled ?? SEARCH_DEFAULTS[id].enabled])) as SearchSettingsState['enabled'],
       configured: { deepseek: !!this.key('deepseek'), tavily: !!this.key('tavily') },
-      fallbackEnabled: search.fallbackEnabled, tavilySearchDepth: search.tavily.searchDepth,
+      fallbackEnabled: search.fallbackEnabled ?? false, tavilySearchDepth: search.tavily?.searchDepth ?? 'basic',
     };
   }
 
@@ -126,8 +126,8 @@ export class BrowserSearchService {
         return out;
       }
       if (id === 'deepseek' && Array.from(query).length > 128) throw new SearchApiError('DeepSeek 搜索词最多 128 个 Unicode 字符，请缩短 query。');
-      const results = await this.api.search(id, this.key(id), query, count, this.opts.cfg.search.tavily.searchDepth, this.opts.cfg.requestTimeoutMs, ctx.signal);
-      return { text: `搜索：${query}\n${results.length ? results.map((r, i) => `${i + 1}. ${clip(r.title, 150)}\n${r.url}\n来源：${clip(r.source, 150)}\n${clip(r.summary, 1600)}`).join('\n\n') : '没有搜索结果。'}` };
+      const results = await this.api.search(id, this.key(id), query, count, this.opts.cfg.search.tavily?.searchDepth ?? 'basic', this.opts.cfg.requestTimeoutMs, ctx.signal);
+      return { text: `搜索：${clip(query, 60)}\n${results.length ? results.map((r, i) => `${i + 1}. ${clip(r.title, 150)}\n${r.url}\n来源：${clip(r.source, 150)}\n${clip(r.summary, 240)}`).join('\n\n') : '没有搜索结果。'}` };
     });
   }
 
@@ -136,11 +136,11 @@ export class BrowserSearchService {
     let url: string;
     try { url = publicPageUrl(valueOf(args.url)); }
     catch (error) { return Promise.resolve(fail((error as Error).message)); }
-    const maxChars = typeof args.maxChars === 'number' && Number.isFinite(args.maxChars) ? Math.max(200, Math.min(40000, Math.floor(args.maxChars))) : 8000;
+    const maxChars = typeof args.maxChars === 'number' && Number.isFinite(args.maxChars) ? Math.max(200, Math.min(40000, Math.floor(args.maxChars))) : 4000;
     return this.run(valueOf(args.engine), true, ctx, async id => {
       if (isPageProvider(id)) throw new SearchApiError('该引擎不支持抓取。');
       const r = await this.api.fetchPage(id, this.key(id), url, this.opts.cfg.requestTimeoutMs, ctx.signal);
-      return { text: `标题：${r.title || '未提供'}\nURL：${r.url}\n\n${r.content.slice(0, maxChars)}${r.content.length > maxChars ? `\n…（正文已截断，共 ${r.content.length} 字符）` : ''}` };
+      return { text: `标题：${clip(r.title, 150) || '未提供'}\nURL：${r.url}\n\n${r.content.slice(0, maxChars)}${r.content.length > maxChars ? `\n…（正文已截断，共 ${r.content.length} 字符）` : ''}` };
     });
   }
 }

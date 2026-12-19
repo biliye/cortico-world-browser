@@ -1,5 +1,12 @@
 # Changelog
 
+## Unreleased
+
+- 支持 Google 网页搜索（#3，感谢 @Fauquwo），默认关闭。新增连接成功事件开关 `emitReadyEvent`（#4），默认保持开启。
+- 修复文件上传误报找不到元素、导航失败误报成功、断线等待到超时，以及读页漏掉长文本、Shadow DOM 和同源 iframe 的问题。
+- 收紧旧 Chrome 的 profile 匹配，统一闲置回收与视频观看保护，修复分 P 参数覆盖。填表拒绝不可编辑的目标。
+- 精简环境提示词、工具定义与默认回执。读页可指定 `maxLinks`，JS 可指定 `maxChars`。各工具的新默认值和上限见 README。
+
 ## 0.4.1
 
 - 修「她的 Chrome 已经在跑，但没带调试口」时 World 起不来的问题：起浏览器前先认占着她 profile 的

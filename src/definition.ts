@@ -104,8 +104,8 @@ export const BROWSER: WorldDefinition<BrowserConfigSection> = {
         ...Object.fromEntries(VIDEO_TOOL_DECLS.map(t => [t.name, t.description])),
         browser_fetch: { zh: '用 DeepSeek 或 Tavily 抓取公开网页，返回 Markdown 正文。', en: 'Fetches public page content as Markdown through DeepSeek or Tavily.' },
         browser_open: {
-          zh: '在他的浏览器里新开一个后台标签页打开地址，并读回标题、正文与链接。',
-          en: 'Opens an address in a new background tab in his browser and reads back the title, text and links.',
+          zh: '在配置的浏览器中新开页面，返回 target、标题、正文和链接。',
+          en: 'Opens a page in the configured browser and returns its target, title, text and links.',
         },
         browser_search: {
           zh: '按配置的引擎顺序搜索，返回标题、链接、摘要与实际引擎。',
@@ -164,7 +164,7 @@ export const BROWSER: WorldDefinition<BrowserConfigSection> = {
     events: [
       {type:'browser.video.state', description:{zh:'视频页或播放状态变化。',en:'Video page or playback state changed.'},trigger:'flush'},
       {type:'browser.video.scene', description:{zh:'观看中的画面拼图、字幕和历史弹幕。',en:'Frame montage, subtitles and historical video danmaku while watching.'},trigger:'debounce'},
-      { type: 'browser.ready', description: { zh: '浏览器连上了，工具可用。', en: 'The browser is connected; the tools are usable.' } },
+      { type: 'browser.ready', description: { zh: '浏览器连接成功，可关闭此通知。', en: 'Browser connected. This notification is optional.' } },
       { type: 'browser.down', description: { zh: '浏览器起不来或连不上（专属实例没起来、远程调试开关没打开等），工具会报失败。', en: 'The browser could not be started or reached (own instance failed to launch, remote debugging toggle off); the tools report failure.' } },
     ],
   },

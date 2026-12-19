@@ -20,6 +20,8 @@ export interface BrowserConfigSection {
   browser: string;
   /** 连上浏览器的上限（发现 + WebSocket 握手 + 验证都算在里面）。 */
   readyTimeoutMs: number;
+  /** 仅控制连接成功事件，故障照常报告。 */
+  emitReadyEvent: boolean;
   /** 单次调用的超时。 */
   requestTimeoutMs: number;
   /** 页面闲置多久被自动关掉（分钟）。管的是她开出来的页面；操作员自己的页面永远不动。 */
@@ -59,6 +61,7 @@ export const BROWSER_DEFAULTS: BrowserConfigSection = {
   enabled: false,
   browser: '',
   readyTimeoutMs: 30000,
+  emitReadyEvent: true,
   requestTimeoutMs: 30000,
   tabIdleMinutes: 15,
   ownBrowser: false,
@@ -83,6 +86,12 @@ export const BROWSER_CONFIG_GROUP: ConfigGroup = {
         description: 'chrome / edge / chromium。必须是你要操作的那一个，而且已经打开它的远程调试开关（专属实例模式下固定是 chrome）；否则连不上，World 起不来。改完要重启这个 World 才生效。',
         enum: ['chrome', 'edge', 'chromium'],
         'x-hot': false,
+      },
+      'worlds.browser.emitReadyEvent': {
+        type: 'boolean',
+        title: '连接成功时发送事件',
+        description: '关闭后不向模型推送 browser.ready，状态灯、日志和故障通知保留。下次启动生效。',
+        'x-hot': true,
       },
       'worlds.browser.readyTimeoutMs': {
         type: 'integer',

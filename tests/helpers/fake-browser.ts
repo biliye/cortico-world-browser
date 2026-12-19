@@ -32,6 +32,9 @@ export interface FakeBrowserControls {
   navDelayMs: number;
   /** 设了就让 `Page.navigate` 以这个正文回 CDP 错误（站点打不开的现场）。 */
   navError: string | null;
+  navErrorText?: string;
+  disconnectOnNavigate?: boolean;
+  rejectClose?: boolean;
   /** 设了就让一次点击顺手开出一张新页面（`target=_blank` 链接的现场）。 */
   clickOpens: { url: string; title: string } | null;
   /** 让 `Target.createTarget {newWindow:true}` 失败——"建不成窗口退回后台 tab"的现场。 */
@@ -131,6 +134,7 @@ export async function fakeBrowser(): Promise<FakeBrowser> {
       }
       case 'Target.closeTarget': {
         const targetId = String(params.targetId ?? '');
+        if (controls.rejectClose) return { error: {code:-32000, message:'close rejected'} };
         controls.closed.push(targetId);
         controls.pages = controls.pages.filter((page) => page.targetId !== targetId);
         return { result: {} };
@@ -168,6 +172,7 @@ export async function fakeBrowser(): Promise<FakeBrowser> {
         const url = String(params.url ?? '');
         controls.navBodies.push(url);
         if (controls.navDelayMs > 0) await sleep(controls.navDelayMs);
+        if (controls.navErrorText) return { result: { frameId: 'frame-1', errorText: controls.navErrorText } };
         if (controls.navError) return { error: { code: -32000, message: controls.navError } };
         const page = pageOf(msg.sessionId);
         if (page) page.url = url;
@@ -189,10 +194,11 @@ export async function fakeBrowser(): Promise<FakeBrowser> {
         return { result: { root: { nodeId: 1 } } };
       case 'DOM.querySelector': {
         const selector = String(params.selector ?? '');
-        if (selector.includes('没有这个')) return { result: { node: { nodeId: 0 } } };
-        return { result: { node: { nodeId: 2 } } };
+        if (selector.includes('没有这个')) return { result: { nodeId: 0 } };
+        return { result: { nodeId: 2 } };
       }
       case 'DOM.setFileInputFiles': {
+        if (params.nodeId !== 2) return { error: { code: -32000, message: 'Invalid nodeId' } };
         const files = Array.isArray(params.files) ? params.files : [];
         controls.uploads.push({ selector: '', count: files.length });
         return { result: {} };
@@ -304,6 +310,7 @@ export async function fakeBrowser(): Promise<FakeBrowser> {
     const reply = (msg: CdpMessage): void => {
       void (async () => {
         if (typeof msg.id !== 'number') return;
+        if (msg.method === 'Page.navigate' && controls.disconnectOnNavigate) { socket.destroy(); return; }
         const outcome = await dispatch(msg).catch((err: unknown): { result?: unknown; error?: { code: number; message: string } } => ({
           error: { code: -32000, message: err instanceof Error ? err.message : String(err) },
         }));

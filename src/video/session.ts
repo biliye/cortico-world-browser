@@ -491,7 +491,7 @@ export class BilibiliSession {
         this.mode = 'browsing';
         await this.refreshIdentity();
         const video = /\/video\//.test(url) ? await this.loadVideoPage() : null;
-        return { text: '已绑定视频页 target: ' + this.targetId + (video ? '\n' + this.describeVideo(video) : '') };
+        return { text: '已绑定视频页' + (video ? '\n' + this.describeVideo(video) : '') };
       },
       browser_video_open: (a) => this.open(a),
       browser_video_play: (a) => this.play(a),
@@ -572,7 +572,11 @@ export class BilibiliSession {
       if (!/(^|\.)bilibili\.com$/.test(u.hostname) && !/(^|\.)b23\.tv$/.test(u.hostname)) throw new BrowserRefusal('这个窗口只开 bilibili.com 的页面');
       url = u.toString();
     }
-    if (p > 1 && /\/video\//.test(url)) url += (url.includes('?') ? '&' : '?') + `p=${p}`;
+    if (p && /\/video\//.test(url)) {
+      const videoUrl = new URL(url);
+      videoUrl.searchParams.set('p', String(p));
+      url = videoUrl.href;
+    }
     await this.navigate(url);
     await this.refreshIdentity();
     this.mode = 'browsing';
@@ -717,7 +721,7 @@ export class BilibiliSession {
   private async comments(args: Args): Promise<ToolOutcome> {
     if (!/\/video\//.test(this.browser.url())) throw new BrowserRefusal('当前窗口不是视频页');
     if (this.mode === 'watching' || this.mode === 'paused') await this.leaveWatching();
-    const count = typeof args.count === 'number' ? Math.max(1, Math.min(50, Math.round(args.count))) : 15;
+    const count = typeof args.count === 'number' ? Math.max(1, Math.min(50, Math.round(args.count))) : 5;
     const list = await this.browser.readComments(count);
     if (!list.length) return { text: '已滚到评论区,但还没读到评论(可能还在加载,或这个视频关了评论);用 browser_shot 对这个 target 截图。', failed: true };
     return { text: `评论区前 ${list.length} 条:\n${list.map((c, i) => `${i + 1}. ${c.user}${c.likes ? `(赞 ${c.likes})` : ''}:${c.text}`).join('\n')}` };

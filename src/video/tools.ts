@@ -4,11 +4,11 @@ import type { ToolDef } from 'cortico/core/types.ts';
 type Decl = Omit<ToolDef, 'handler'>;
 
 export const VIDEO_TOOL_DECLS: readonly Decl[] = [
-  {name:'browser_video_attach', tags:['act'], description:'将 browser_open 打开的 B 站页面绑定为当前视频页。target 是 Browser 的页面 ID。为捕获字幕与弹幕响应会重新加载页面，并暂停当前播放。', parameters:{type:'object', properties:{target:{type:'string'}}, required:['target']}},
+  {name:'browser_video_attach', tags:['act'], description:'绑定已有 B 站 target，会重载并暂停以捕获字幕和弹幕。', parameters:{type:'object', properties:{target:{type:'string'}}, required:['target']}},
   {
     name: 'browser_video_open',
     tags: ['act'],
-    description: '在绑定的 B 站页面里打开一个页面:B 站视频(BV 号或网址,可带分 P)、上一次列表里的序号,或不给参数回首页。打开视频页只是打开,不播放;回执带标题、UP 主、时长、分 P、简介开头、有没有字幕、弹幕总数。',
+    description: '打开 B 站视频或首页，返回页面信息，不自动播放。',
     parameters: {
       type: 'object',
       properties: {
@@ -21,7 +21,7 @@ export const VIDEO_TOOL_DECLS: readonly Decl[] = [
   {
     name: 'browser_video_play',
     tags: ['act'],
-    description: '从当前打开的视频页开始观看:网页全屏、播放,之后按 World 配置的间隔自动收到一张观察帧(画面拼图 + 这段的字幕和视频弹幕)。可从指定秒数开始。',
+    description: '播放并自动观察画面、字幕与弹幕，可指定起点。',
     parameters: { type: 'object', properties: { fromSec: { type: 'number', minimum: 0, description: '从这一秒开始;省略则从当前位置' } }, required: [] },
   },
   {
@@ -61,7 +61,7 @@ export const VIDEO_TOOL_DECLS: readonly Decl[] = [
   {
     name: 'browser_video_quality',
     tags: ['act', 'read'],
-    description: '看或改播放画质。不带参数列出播放器画质菜单里的档位和当前档;带 level 就在菜单里点那一档(如 "720P"、"480P"、"自动")。视频老是卡住时降一档。',
+    description: '列出画质和当前档，指定 level 则切换。',
     parameters: { type: 'object', properties: { level: { type: 'string', description: '档位文字的一部分,如 "720P";省略只看' } }, required: [] },
   },
   {
@@ -73,7 +73,7 @@ export const VIDEO_TOOL_DECLS: readonly Decl[] = [
   {
     name: 'browser_video_search',
     tags: ['act', 'read'],
-    description: '在绑定的 B 站页面里打开 B 站搜索结果页,回执是编号的结果列表(标题、UP 主、时长、播放量、发布时间)。之后 browser_video_open 给编号就能打开其中一条。',
+    description: 'B 站站内搜索，返回可用 browser_video_open 打开的编号列表。',
     parameters: {
       type: 'object',
       properties: {
@@ -93,6 +93,6 @@ export const VIDEO_TOOL_DECLS: readonly Decl[] = [
     name: 'browser_video_comments',
     tags: ['act', 'read'],
     description: '把页面滚到评论区并读取已加载的评论(热评在前):楼主、点赞数、正文。',
-    parameters: { type: 'object', properties: { count: { type: 'integer', minimum: 1, maximum: 50, description: '最多读几条,默认 15' } }, required: [] },
+    parameters: { type: 'object', properties: { count: { type: 'integer', minimum: 1, maximum: 50, description: '最多读几条,默认 5' } }, required: [] },
   },
 ];

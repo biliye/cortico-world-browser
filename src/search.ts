@@ -22,8 +22,9 @@ function clip(value: string, maxChars: number): string {
 export type SearchEngineId = 'bing' | 'sogou' | 'baidu' | 'google';
 
 /** 一次搜索默认要几条、最多几条。 */
-export const SEARCH_COUNT_DEFAULT = 10;
+export const SEARCH_COUNT_DEFAULT = 5;
 export const SEARCH_COUNT_MAX = 20;
+export const SEARCH_FALLBACK_MAX = 600;
 /** 回执里标题与摘要各自的上限（抽回来的原值更长，只在这里截）。 */
 const TITLE_MAX = 70;
 const SNIPPET_MAX = 110;
@@ -84,19 +85,19 @@ const BAIDU: SearchEngineSpec = {
   redirects: true,
   // 2026-10-12 在真结果页上量到：标题里会被塞进噪声字符（`机械键!盘选购:指南:从!入门到进阶`），
   // 那是它的字体反爬，不是我们抽错了。摘要也常抽不到。所以这一家排在最后，并且直说。
-  caveat: '百度会在标题里塞进噪声字符（它的反爬手段），摘要也常常抽不到：能对照，别照着抄。要用就用 Bing 校对一遍。',
+  caveat: '百度标题可能有噪声字符，请核对。',
 };
 
 const GOOGLE: SearchEngineSpec = {
   id: 'google',
   label: 'Google',
   pageUrl: (query) => `https://www.google.com/search?q=${encodeURIComponent(query)}`,
-  anchors: ['#search a:has(> h3)', '#search a:has(h3)', 'main a:has(h3)'],
+  anchors: ['#search a:has(h3)', 'main a:has(h3)'],
   snippets: ['.VwiC3b', '[data-sncf]', '.yXK7lf'],
   sources: ['.VuuXrf'],
   container: '.MjjYud',
   redirects: false,
-  caveat: '若打开的是 Google 同意页或验证页，先在浏览器中完成操作，再重试搜索。',
+  caveat: '若打开的是 Google 同意页或验证页，请操作员确认后重试。',
 };
 
 export const SEARCH_ENGINES: Record<SearchEngineId, SearchEngineSpec> = {
@@ -110,7 +111,7 @@ export const SEARCH_ENGINES: Record<SearchEngineId, SearchEngineSpec> = {
 export const SEARCH_ENGINE_DEFAULT: SearchEngineId = 'bing';
 
 export function isSearchEngineId(value: string): value is SearchEngineId {
-  return value === 'bing' || value === 'sogou' || value === 'baidu' || value === 'google';
+  return Object.hasOwn(SEARCH_ENGINES, value);
 }
 
 /** 结果页地址。`engine` 不在表里时由调用方先挡掉。 */
@@ -168,7 +169,8 @@ const HARVEST_SOURCE = `(spec) => {
     if (hits.length >= spec.count) break;
     const url = anchor.href || '';
     if (!/^https?:/i.test(url) || seen.has(url)) continue;
-    let title = clean(anchor.innerText || anchor.textContent);
+    const titleNode = spec.id === 'google' ? (anchor.querySelector('h3') || anchor) : anchor;
+    let title = clean(titleNode.innerText || titleNode.textContent);
     if (!title) {
       const heading = anchor.closest && anchor.closest('h2, h3, h4');
       title = heading ? clean(heading.innerText || heading.textContent) : '';
@@ -205,13 +207,13 @@ export function searchExpression(engine: SearchEngineId, count: number): string 
   return `(${HARVEST_SOURCE})(${JSON.stringify(inline)})`;
 }
 
-/** 结果条数：3 到 20 之间，默认 10。 */
+/** 结果条数：3 到 20 之间，默认 5。 */
 export function clampCount(value: unknown): number {
   if (typeof value !== 'number' || !Number.isFinite(value)) return SEARCH_COUNT_DEFAULT;
   return Math.min(SEARCH_COUNT_MAX, Math.max(3, Math.floor(value)));
 }
 
-/** 把页面回的东西收成 `SearchHarvest`；形状不对时返回 null（调用方据此退回整页正文）。 */
+/** 把页面回的东西收成 `SearchHarvest`；形状不对时返回 null（调用方据此退回正文摘录）。 */
 export function normalizeHarvest(value: unknown, engine: SearchEngineId): SearchHarvest | null {
   if (typeof value !== 'object' || value === null) return null;
   const raw = value as { anchors?: unknown; title?: unknown; url?: unknown; hits?: unknown };
@@ -252,14 +254,14 @@ export function isRedirectLink(engine: SearchEngineId, url: string): boolean {
   if (!SEARCH_ENGINES[engine].redirects) return false;
   const host = hostOf(url);
   const path = pathOf(url);
-  if (engine === 'baidu') return host.endsWith('baidu.com') && path.startsWith('/link');
-  if (engine === 'sogou') return host.endsWith('sogou.com') && path.startsWith('/link');
+  if (engine === 'baidu') return (host === 'baidu.com' || host.endsWith('.baidu.com')) && path.startsWith('/link');
+  if (engine === 'sogou') return (host === 'sogou.com' || host.endsWith('.sogou.com')) && path.startsWith('/link');
   return false;
 }
 
 export interface RenderOptions {
   target: string;
-  /** 抽取一条都没命中时，附在回执末尾的整页正文（为空表示不附）。 */
+  /** 抽取一条都没命中时，供回执摘录的正文（为空表示不附）。 */
   fallbackText?: string;
 }
 
@@ -269,14 +271,14 @@ export interface RenderOptions {
  */
 export function renderSearch(engine: SearchEngineId, query: string, harvest: SearchHarvest, opts: RenderOptions): string {
   const spec = SEARCH_ENGINES[engine];
-  const head = `搜索「${clip(query, 60)}」（${spec.label}）${harvest.hits.length > 0 ? `：${harvest.hits.length} 条` : '：一条都没抽出来'}`;
-  const where = `结果页：${harvest.url || searchUrl(engine, query)}（target ${opts.target}，想自己细看这一页就 browser_read 它）`;
+  const head = `搜索「${clip(query, 60)}」${harvest.hits.length > 0 ? `：${harvest.hits.length} 条` : '：一条都没抽出来'}`;
+  const where = `target ${opts.target}`;
   if (harvest.hits.length === 0) {
     const why =
       harvest.anchors === 0
         ? '这一页上没有匹配到结果的锚点：多半是引擎换了页面结构，或者它给了验证页/空白页。'
         : `页面上有 ${harvest.anchors} 个候选，但一条都没能组成条目（标题或地址是空的）。`;
-    return [head, where, why, spec.caveat ?? '', opts.fallbackText ? `这一页此刻的正文（自己从里面挑）：\n${opts.fallbackText}` : '']
+    return [head, where, why, spec.caveat ?? '', opts.fallbackText ? `正文摘录：\n${clip(opts.fallbackText, SEARCH_FALLBACK_MAX)}` : '']
       .filter((part) => part !== '')
       .join('\n');
   }
@@ -286,16 +288,9 @@ export function renderSearch(engine: SearchEngineId, query: string, harvest: Sea
       .filter((part) => part !== '');
     return `${index + 1}. ${body.join('\n   ')}`;
   });
-  const tail = [
-    spec.redirects
-      ? `（${spec.label}的地址是它自己的跳转链接：打开会落到真页，但从地址上看不出是哪个站点。）`
-      : '',
-    spec.caveat ?? '',
-    '要读哪一条，就用 browser_open 打开它的地址——**别去点结果页上的链接**：那些是 `target=_blank`，程序化的点击开不出新页面（真鼠标那一下才行），而按地址打开没有这一层。',
-  ]
-    .filter((part) => part !== '')
-    .join('\n');
-  return [head, where, ...lines, tail].join('\n');
+  const tail = harvest.hits.some(hit => hit.redirect) ? '跳转链接看不出是哪个站点。' : '';
+  return [head + ' · ' + where, ...lines, tail, engine === 'baidu' ? spec.caveat : '', '按地址 browser_open，别去点结果页上的链接。']
+    .filter(Boolean).join('\n');
 }
 
 function hostOf(url: string): string {

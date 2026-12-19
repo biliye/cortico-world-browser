@@ -14,38 +14,53 @@ const READ_SOURCE = `(selector, maxChars) => {
   const links = [];
   const seen = new Set();
   let buf = '';
+  let separator = '';
   let truncated = false;
   const addText = (value) => {
-    const text = String(value === null || value === undefined ? '' : value).replace(/\\s+/g, ' ').trim();
+    const text = String(value ?? '').replace(/\\s+/g, ' ').trim();
     if (!text) return;
-    if (buf.length + text.length + 1 > maxChars) { truncated = true; return; }
-    buf += (buf.length > 0 && buf.charAt(buf.length - 1) !== '\\n' ? ' ' : '') + text;
+    const chunk = (buf ? separator : '') + text;
+    const remaining = maxChars - buf.length;
+    truncated = chunk.length > remaining;
+    buf += chunk.slice(0, remaining);
+    separator = ' ';
   };
   const visit = (node, depth) => {
-    if (truncated || depth > 12) return;
+    if (truncated || depth > 128) return;
+    if (node.nodeType === 9 || node.nodeType === 11) {
+      // 同源 iframe 的 Document 与开放的 ShadowRoot。
+      for (const child of node.childNodes) {
+        if (truncated) break;
+        visit(child, depth + 1);
+      }
+      return;
+    }
     if (node.nodeType === 1) {
       const el = node;
       const tag = el.tagName.toLowerCase();
       if (tag === 'script' || tag === 'style' || tag === 'noscript' || tag === 'template' || tag === 'svg') return;
       const isBlock = blocks.indexOf(' ' + tag + ' ') >= 0;
-      if (isBlock) buf += '\\n';
+      if (isBlock) separator = '\\n';
       if (el.shadowRoot) visit(el.shadowRoot, depth + 1);
       if (tag === 'a' && el.href) {
         const label = String(el.innerText || el.textContent || '').replace(/\\s+/g, ' ').trim().slice(0, 120);
-        if (label && !seen.has(el.href) && links.length < 60) { seen.add(el.href); links.push({ text: label, url: el.href }); }
+        if (label && !seen.has(el.href) && links.length < 21) { seen.add(el.href); links.push({ text: label, url: el.href }); }
       }
       if (tag === 'iframe' || tag === 'frame') {
-        try { const doc = el.contentDocument; if (doc) visit(doc, depth + 1); } catch (err) {}
+        try { const doc = el.contentDocument; if (doc?.body) visit(doc.body, depth + 1); } catch (err) {}
       } else {
-        for (const child of el.childNodes) visit(child, depth + 1);
+        for (const child of el.childNodes) {
+          if (truncated) break;
+          visit(child, depth + 1);
+        }
       }
-      if (isBlock) buf += '\\n';
+      if (isBlock) separator = '\\n';
       return;
     }
     if (node.nodeType === 3) addText(node.nodeValue);
   };
   visit(root, 0);
-  out.text = buf.replace(/[ \\t]+/g, ' ').replace(/ ?\\n ?/g, '\\n').replace(/\\n{2,}/g, '\\n').trim();
+  out.text = buf.trimEnd();
   out.links = links;
   out.truncated = truncated;
   return out;
@@ -65,13 +80,15 @@ const TYPE_SOURCE = `(selector, value, submit) => {
   const el = document.querySelector(selector);
   if (!el) return { ok: false, error: '这个选择器在页面上找不到: ' + selector };
   const tag = el.tagName.toLowerCase();
+  if (el.matches(':disabled') || el.readOnly) return { ok: false, error: '字段已禁用或只读' };
   let applied = '';
   if (tag === 'select') {
     const match = Array.prototype.slice.call(el.options).find((o) => o.value === value || o.text.trim() === value);
-    if (!match) return { ok: false, error: '这个 select 里没有这个选项: ' + value };
+    if (!match) return { ok: false, error: '这个 select 里没有这个选项' };
     el.value = match.value;
     applied = 'select';
   } else if (tag === 'input' || tag === 'textarea') {
+    if (tag === 'input' && /^(button|checkbox|file|hidden|image|radio|reset|submit)$/.test(el.type)) return { ok: false, error: '该输入类型不支持填值' };
     const proto = tag === 'textarea' ? HTMLTextAreaElement.prototype : HTMLInputElement.prototype;
     const desc = Object.getOwnPropertyDescriptor(proto, 'value');
     el.focus();
@@ -82,14 +99,11 @@ const TYPE_SOURCE = `(selector, value, submit) => {
     el.textContent = value;
     applied = 'contenteditable';
   } else {
-    el.focus();
-    el.textContent = value;
-    applied = 'text';
+    return { ok: false, error: '目标不是可编辑字段' };
   }
   el.dispatchEvent(new Event('input', { bubbles: true }));
   el.dispatchEvent(new Event('change', { bubbles: true }));
-  const current = el.value === undefined || el.value === null ? el.textContent : el.value;
-  const out = { ok: true, applied: applied, value: String(current === null || current === undefined ? '' : current).slice(0, 200) };
+  const out = { ok: true, applied };
   if (submit) {
     const form = el.form || (el.closest ? el.closest('form') : null);
     if (form && form.requestSubmit) { form.requestSubmit(); out.submitted = 'form'; }

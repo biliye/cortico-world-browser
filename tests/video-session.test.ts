@@ -67,6 +67,14 @@ async function call(name: string, args: Record<string,unknown> = {}) {
 
 async function panel(name: string, method: string): Promise<Record<string,unknown>> { return await session.webUi().invoke!(name,method,[]) as Record<string,unknown>; }
 
+it('分 P 覆盖旧参数，保留其他查询和片段，也能切回第一 P', async () => {
+  for (const p of [3, 1]) {
+    const target = 'https://www.bilibili.com/video/BV1234567890?t=2&p=4#player';
+    expect((await call('open', {target, p})).failed).not.toBe(true);
+    expect(player.address).toBe('https://www.bilibili.com/video/BV1234567890?t=2&p=' + p + '#player');
+  }
+});
+
 async function watching() {
   expect((await call('open',{target:'BV1234567890'})).failed).not.toBe(true);
   expect((await call('play')).failed).not.toBe(true);
