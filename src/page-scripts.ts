@@ -41,10 +41,8 @@ const READ_SOURCE = `(selector, maxChars) => {
       if (tag === 'script' || tag === 'style' || tag === 'noscript' || tag === 'template' || tag === 'svg') return;
       const isBlock = blocks.indexOf(' ' + tag + ' ') >= 0;
       if (isBlock) separator = '\\n';
-      if (tag === 'a' && el.href) {
-        const label = String(el.innerText || el.textContent || '').replace(/\\s+/g, ' ').trim().slice(0, 120);
-        if (label && !seen.has(el.href) && links.length < 21) { seen.add(el.href); links.push({ text: label, url: el.href }); }
-      }
+      // 标签取自同一次合成树遍历，避免 innerText/textContent 把 slot 备用文字带回来。
+      const linkStart = tag === 'a' && el.href && !seen.has(el.href) && links.length < 21 ? buf.length : -1;
       if (el.shadowRoot) {
         visit(el.shadowRoot, depth + 1);
       } else if (tag === 'iframe' || tag === 'frame') {
@@ -56,6 +54,10 @@ const READ_SOURCE = `(selector, maxChars) => {
           if (truncated) break;
           visit(child, depth + 1);
         }
+      }
+      if (linkStart >= 0 && !seen.has(el.href) && links.length < 21) {
+        const label = buf.slice(linkStart).trim().replace(/\\s+/g, ' ').slice(0, 120);
+        if (label) { seen.add(el.href); links.push({ text: label, url: el.href }); }
       }
       if (isBlock) separator = '\\n';
       return;
@@ -86,10 +88,19 @@ const TYPE_SOURCE = `async (selector, value, submit) => {
   if (el.matches(':disabled') || el.readOnly) return { ok: false, error: '字段已禁用或只读' };
   let applied = '';
   let matches;
-  const form = el.form || el.closest('form');
+  const owner = () => 'form' in el ? el.form : el.closest('form');
+  const form = owner();
+  const name = el.getAttribute('name');
+  if (submit && 'form' in el && !form && el.hasAttribute('form')) {
+    return { ok: false, error: '字段指定的表单不存在，未请求提交' };
+  }
   const rejected = { ok: false, error: '字段未接受输入或页面改写了字段，未请求提交' };
   if (tag === 'select') {
-    const match = Array.prototype.slice.call(el.options).find((o) => o.value === value || o.text.trim() === value);
+    const options = Array.from(el.options);
+    const exact = options.filter(o => o.value === value);
+    const candidates = exact.length ? exact : options.filter(o => o.label.trim() === value);
+    if (candidates.length > 1) return { ok: false, error: '匹配到多个选项，请提供唯一的选项值' };
+    const match = candidates[0];
     if (!match) return { ok: false, error: '这个 select 里没有这个选项' };
     if (match.matches(':disabled')) return { ok: false, error: '选项已禁用' };
     const expected = match.value;
@@ -123,7 +134,7 @@ const TYPE_SOURCE = `async (selector, value, submit) => {
     return { ok: false, error: '目标不是可编辑字段' };
   }
   const accepted = () => el.isConnected && !el.matches(':disabled') && !el.readOnly &&
-    (el.form || el.closest('form')) === form && matches();
+    owner() === form && el.getAttribute('name') === name && matches();
   if (!accepted()) return rejected;
   el.dispatchEvent(new Event('input', { bubbles: true }));
   el.dispatchEvent(new Event('change', { bubbles: true }));

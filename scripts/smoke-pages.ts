@@ -23,6 +23,23 @@ const server = createServer((req, res) => {
     <div id=search><div class=MjjYud>
       <a href="/article"><span class=VuuXrf>Source</span><h3>First result</h3></a>
       <div class=VwiC3b>Snippet</div></div></div>
+    <form id=shipping onsubmit="event.preventDefault(); orders.push(Object.fromEntries(new FormData(this)))">
+      <input id=orphan name=addr onchange="this.setAttribute('form','missing')">
+      <input id=unnamed name=addr onchange="this.removeAttribute('name')">
+      <input id=renamed name=addr onchange="this.name='moved'">
+      <input id=moved name=addr onchange="this.setAttribute('form','elsewhere')">
+      <input id=invalid name=addr form=missing>
+    </form>
+    <form id=elsewhere onsubmit="event.preventDefault(); orders.push(Object.fromEntries(new FormData(this)))"></form>
+    <input id=external name=addr form=elsewhere>
+    <form onsubmit="event.preventDefault(); orders.push(Object.fromEntries(new FormData(this)))">
+      <select id=region name=region>
+        <option value=US>CA</option><option value=CA>Canada</option>
+        <option value=X>Duplicate</option><option value=Y>Duplicate</option>
+      </select>
+    </form>
+    <button id=off disabled onclick="disabledHits++">Off</button>
+    <fieldset disabled><button id=inherited onclick="disabledHits++">Off</button></fieldset>
     <div id=slots><span>Current</span><span slot=unused>Unused</span></div>
     <form onsubmit="event.preventDefault(); window.sent++">
       <input type=number id=num value=42><input type=range id=range max=10>
@@ -32,8 +49,10 @@ const server = createServer((req, res) => {
     <button id=real style="position:fixed;left:10px;top:100px" onclick="window.realHits++"><span>real</span></button>
     <button id=other style="position:fixed;left:10px;top:100px;width:100px;height:50px" onclick="window.otherHits++">other</button>
     <script>
+      window.orders = [];
+      window.disabledHits = 0;
       window.sent = window.realHits = window.otherHits = 0;
-      document.querySelector('#slots').attachShadow({mode:'open'}).innerHTML='before <slot>Fallback</slot> after';
+      document.querySelector('#slots').attachShadow({mode:'open'}).innerHTML='before <a href="#current"><slot>Fallback</slot></a> after';
     </script>
     <article>${'x'.repeat(500)}</article>`);
 });
@@ -76,9 +95,49 @@ try {
   assert.deepEqual(await evaluate('Promise.all(Array.from(document.querySelector("#file").files, file => file.text()))'), ['local upload', 'second']);
   await evaluate('document.querySelector("#file").onchange = function(){this.value=""}');
   await assert.rejects(engine.setFiles(target, '#file', [file], timeout), /无法确认/);
-  assert.deepEqual((await evaluate(readExpression('#slots', 200)) as {text:string}).text, 'before Current after');
+  for (const [name, content] of [['other.txt', 'local upload'], ['fixture.txt', 'short']]) {
+    await evaluate(`document.querySelector("#file").onchange = function() {
+      const data = new DataTransfer();
+      data.items.add(new File([${JSON.stringify(content)}], ${JSON.stringify(name)}));
+      this.files = data.files;
+    }`);
+    await assert.rejects(engine.setFiles(target, '#file', [file], timeout), (err: Error) => {
+      assert.match(err.message, /无法确认/);
+      assert.doesNotMatch(err.message, /fixture|other\.txt/);
+      return true;
+    });
+  }
+  const checkSlot = async (label: string) => {
+    const slot = await evaluate(readExpression('#slots', 200)) as {text:string; links:{text:string}[]};
+    assert.equal(slot.text, 'before ' + label + ' after');
+    assert.equal(slot.links[0].text, label);
+  };
+  await checkSlot('Current');
   await evaluate('document.querySelector("#slots span").remove()');
-  assert.equal((await evaluate(readExpression('#slots', 200)) as {text:string}).text, 'before Fallback after');
+  await checkSlot('Fallback');
+  const fill = async (selector: string, value: string) =>
+    (await evaluate(typeExpression(selector, value, true)) as {ok:boolean}).ok;
+  for (const selector of ['#orphan', '#unnamed', '#renamed', '#moved', '#invalid']) {
+    assert.equal(await fill(selector, 'new'), false, selector);
+  }
+  assert.equal(await fill('#region', 'Duplicate'), false);
+  assert.deepEqual(await evaluate('orders'), []);
+  await evaluate('document.querySelector("#moved").remove()');
+  assert.equal(await fill('#external', 'new'), true);
+  assert.equal(await fill('#region', 'CA'), true);
+  await evaluate('document.querySelector("#region").prepend(document.querySelector("#region option[value=CA]"))');
+  assert.equal(await fill('#region', 'CA'), true);
+  assert.equal(await fill('#region', 'Canada'), true);
+  assert.deepEqual(await evaluate('orders'), [{addr:'new'}, {region:'CA'}, {region:'CA'}, {region:'CA'}]);
+  for (const native of [false, true]) {
+    for (const selector of ['#off', '#inherited']) {
+      await assert.rejects(engine.click(target, selector, native, timeout), /禁用/);
+    }
+  }
+  assert.equal(await evaluate('disabledHits'), 0);
+  await evaluate('document.querySelector("#off").disabled = false');
+  await engine.click(target, '#off', false, timeout);
+  assert.equal(await evaluate('disabledHits'), 1);
   for (const [selector, value] of [['#num', 'abc'], ['#range', '20'], ['#sel', 'no'], ['#sel', 'off'], ['#rewrite', 'changed']]) {
     assert.equal((await evaluate(typeExpression(selector, value, true)) as {ok:boolean}).ok, false);
   }
@@ -94,7 +153,7 @@ try {
   const page = await evaluate(readExpression(null, 2000)) as {text:string; links:unknown[]};
   assert.match(page.text, /shadow text/);
   assert.match(page.text, /frame text/);
-  assert.equal(page.links.length, 2);
+  assert.equal(page.links.length, 3);
   const article = await evaluate(readExpression('article', 200)) as {text:string; truncated:boolean};
   assert.equal(article.text, 'x'.repeat(200));
   assert.equal(article.truncated, true);

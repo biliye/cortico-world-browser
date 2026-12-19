@@ -215,7 +215,7 @@
           },
           "value": {
             "type": "string",
-            "description": "Text to put in, or the option of a select."
+            "description": "Text to enter. For select, exact value takes priority, then a unique label. Ambiguous matches fail."
           },
           "submit": {
             "type": "boolean",

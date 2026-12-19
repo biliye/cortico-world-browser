@@ -9,7 +9,7 @@
  * 什么时候用哪个工具、失败了怎么解释，是 World 与 bot 的事。
  */
 import { access, constants, stat } from 'node:fs/promises';
-import { isAbsolute } from 'node:path';
+import { basename, isAbsolute } from 'node:path';
 import type { Logger } from 'cortico/core/types.ts';
 import { discoverFixedPort, discoverToggledBrowser, type DebugPortDiscovery } from './browser-discovery.ts';
 
@@ -524,6 +524,9 @@ export class CdpEngine {
           expression: `(() => {
         const el = document.querySelector(${selectorJson});
         if (!el) return { error: '未找到元素: ' + ${selectorJson} };
+        if (el.matches(':disabled') || el.closest('button:disabled, [inert], [aria-disabled="true"]')) {
+          return { error: '目标已禁用，请重新查看页面' };
+        }
         el.scrollIntoView({ block: 'center' });
         el.click();
         return { clicked: true, tag: el.tagName, text: (el.textContent || '').slice(0, 100) };
@@ -594,10 +597,13 @@ export class CdpEngine {
     if (typeof nodeId !== 'number' || nodeId === 0) {
       throw new EngineError(`未找到元素: ${selector}`, 400);
     }
+    const expected: Array<{ name: string; size: number }> = [];
     for (const file of files) {
       try {
-        if (!isAbsolute(file) || !(await stat(file)).isFile()) throw new Error('invalid file');
+        const info = isAbsolute(file) ? await stat(file) : null;
+        if (!info?.isFile()) throw new Error('invalid file');
         await access(file, constants.R_OK);
+        expected.push({ name: basename(file), size: info.size });
       } catch {
         throw new EngineError('请提供存在且可读的普通文件的绝对路径，未挂载任何文件', 400);
       }
@@ -611,10 +617,11 @@ export class CdpEngine {
         objectId, returnByValue: true,
         functionDeclaration: `function () {
           if (!this.isConnected || !(this instanceof HTMLInputElement) || this.type !== 'file') return null;
-          return {disabled: this.matches(':disabled'), multiple: this.multiple, count: this.files.length};
+          const files = Array.from(this.files, file => ({name: file.name, size: file.size}));
+          return {disabled: this.matches(':disabled'), multiple: this.multiple, files};
         }`,
       }, sessionId, timeoutMs);
-      return reply.result?.value as { disabled: boolean; multiple: boolean; count: number } | null;
+      return reply.result?.value as { disabled: boolean; multiple: boolean; files: typeof expected } | null;
     };
     try {
       const field = await inspect();
@@ -622,8 +629,12 @@ export class CdpEngine {
       if (files.length > 1 && !field.multiple) throw new EngineError('此控件只允许上传一个文件，未挂载任何文件', 400);
       await this.send('DOM.setFileInputFiles', { nodeId, files: [...files] }, sessionId, timeoutMs);
       const actual = await inspect().catch(() => null);
-      if (actual?.count !== files.length) throw new EngineError('无法确认全部文件已挂载，请检查页面', 500);
-      return actual.count;
+      const mounted = actual?.files;
+      if (!Array.isArray(mounted) || mounted.length !== expected.length ||
+          expected.some(({name, size}, i) => mounted[i]?.name !== name || mounted[i]?.size !== size)) {
+        throw new EngineError('无法确认全部文件已按原样挂载，请先核对页面上的附件再提交或重试', 500);
+      }
+      return mounted.length;
     } finally {
       await this.send('Runtime.releaseObject', { objectId }, sessionId, timeoutMs).catch(() => {});
     }

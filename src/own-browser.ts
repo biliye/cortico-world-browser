@@ -107,6 +107,34 @@ function normalizeWinPath(value: string): string {
 }
 
 /**
+ * 只接受能明确拆分的 Windows 命令行。引号外的空格或制表符结束参数。
+ * 引号前每对反斜杠表示一个反斜杠，字面引号、未闭合引号等有歧义时放弃清理。
+ */
+function chromeArgs(commandLine: string): string[] | null {
+  if (/[\r\n\0]|""/.test(commandLine)) return null;
+  const argv: string[] = [];
+  let arg = '';
+  let quoted = false;
+  for (let i = 0; i < commandLine.length; i++) {
+    const ch = commandLine[i];
+    if (ch === '"') {
+      const slashes = /\\+$/.exec(arg)?.[0].length ?? 0;
+      if (slashes % 2 !== 0) return null;
+      arg = arg.slice(0, arg.length - slashes / 2);
+      quoted = !quoted;
+    } else if (!quoted && (ch === ' ' || ch === '\t')) {
+      if (arg) argv.push(arg);
+      arg = '';
+    } else {
+      arg += ch;
+    }
+  }
+  if (quoted) return null;
+  if (arg) argv.push(arg);
+  return argv.slice(1); // 跳过可执行文件名
+}
+
+/**
  * 从进程清单里挑出「占着她这个 profile 的浏览器主进程」。
  *
  * Chrome 的子进程（渲染器、GPU、crashpad）命令行里带 `--type=`，它们不是拦住新实例的那一个；
@@ -117,11 +145,11 @@ export function pickProfileHolders(rows: readonly ChromeProcessRow[], profileDir
   const needle = normalizeWinPath(profileDir);
   if (needle === '') return [];
   return rows.filter((row) => {
-    const commandLine = row.commandLine.toLowerCase().replace(/\//g, '\\');
-    if (/(?:^|\s)"?--type=/.test(commandLine)) return false;
-    // 只比对完整的参数值，避免把同名前缀的另一个 profile 识别成待清理进程。
-    const match = /(?:^|\s)(?:"--user-data-dir=([^"]+)"|--user-data-dir="([^"]+)"|--user-data-dir=([^"]+?)(?=\s+--|$))/.exec(commandLine);
-    return !!match && normalizeWinPath(match[1] ?? match[2] ?? match[3]) === needle;
+    const args = chromeArgs(row.commandLine);
+    if (!args || args.includes('--') || args.some(arg => /^(?:--?|\/)type(?:=|$)/i.test(arg))) return false;
+    const dirs = args.filter(arg => /^(?:--?|\/)user-data-dir(?:=|$)/i.test(arg));
+    if (dirs.length !== 1 || !dirs[0].startsWith('--user-data-dir=')) return false;
+    return normalizeWinPath(dirs[0].slice('--user-data-dir='.length)) === needle;
   });
 }
 
@@ -135,7 +163,10 @@ function isDefaultChromeProfile(profileDir: string): boolean {
 const LIST_CHROME_SCRIPT = `
 $ErrorActionPreference = 'SilentlyContinue'
 Get-CimInstance Win32_Process -Filter "Name='chrome.exe'" | ForEach-Object {
-  if ($_.CommandLine) { "{0}|{1}" -f $_.ProcessId, $_.CommandLine }
+  if ($_.CommandLine) {
+    $line = [Convert]::ToBase64String([Text.Encoding]::Unicode.GetBytes($_.CommandLine))
+    "{0}|{1}" -f $_.ProcessId, $line
+  }
 }
 `.trim();
 
@@ -190,7 +221,7 @@ async function listChromeProcesses(): Promise<ChromeProcessRow[]> {
     if (separator <= 0) continue;
     const pid = Number(line.slice(0, separator));
     if (!Number.isInteger(pid) || pid <= 0) continue;
-    rows.push({ pid, commandLine: line.slice(separator + 1) });
+    rows.push({ pid, commandLine: Buffer.from(line.slice(separator + 1), 'base64').toString('utf16le') });
   }
   return rows;
 }
@@ -338,7 +369,7 @@ export class OwnBrowser {
     const heldNote =
       holders.length > 0
         ? `；她的 profile 正被 Chrome 占着（PID ${holders.map((row) => row.pid).join('、')}），那个进程没带调试口就结束它再起一次`
-        : '';
+        : '；请手动检查是否有旧 Chrome 占用专属目录，归属不明确的进程不会自动结束';
     return `浏览器起来了但调试口 ${this.opts.cdpPort} 没响应（等了 ${Math.round(timeoutMs / 1000)} 秒）${heldNote}`;
   }
 
@@ -358,7 +389,10 @@ export class OwnBrowser {
     const profileDir = chromeProfileDir(this.opts.home);
     if (isDefaultChromeProfile(profileDir)) return;
     const holders = pickProfileHolders(await listChromeProcesses(), profileDir);
-    const stale = holders.filter((row) => !/--remote-debugging-(?:port|pipe)\b/i.test(row.commandLine));
+    const stale = holders.filter(row => {
+      const args = chromeArgs(row.commandLine);
+      return args && !args.some(arg => /^(?:--?|\/)remote-debugging-(?:port|pipe)\b/i.test(arg));
+    });
     if (stale.length === 0) return;
     log.warn?.('她的 profile 被一个没带调试口的 Chrome 占着：先结束它再拉起', {
       pids: stale.map((row) => row.pid),

@@ -845,7 +845,7 @@ describe('她自己的浏览器实例', () => {
       // 操作员日常那个 profile：不能碰。
       { pid: 13, commandLine: `"C:\\chrome.exe" --user-data-dir=F:\\his\\Google\\Chrome\\User Data --remote-debugging-port=9222` },
       // 配置里写正斜杠、大小写不一样，也要认出来。
-      { pid: 14, commandLine: `"C:\\chrome.exe" --user-data-dir=f:/HER/Google/Chrome/User Data` },
+      { pid: 14, commandLine: `"C:\\chrome.exe" --user-data-dir="f:/HER/Google/Chrome/User Data"` },
     ];
     rows.push(
       { pid: 15, commandLine: 'chrome "--user-data-dir=' + profile + ' Backup"' },
@@ -853,7 +853,28 @@ describe('她自己的浏览器实例', () => {
       { pid: 17, commandLine: 'chrome "--user-data-dir=' + profile + '"' },
       { pid: 18, commandLine: 'chrome --user-data-dir="' + profile + '" --other' },
     );
-    expect(pickProfileHolders(rows, profile).map(row => row.pid)).toEqual([11, 14, 17, 18]);
+    // 11 的 User Data 未加引号，Chrome 实际使用的是 User。
+    expect(pickProfileHolders(rows, profile).map(row => row.pid)).toEqual([14, 17, 18]);
+  });
+
+  it('清理旧进程只认明确且唯一的用户目录参数', () => {
+    const profile = chromeProfileDir('F:/临时目录');
+    const flag = '"--user-data-dir=' + profile + '"';
+    const lines = [
+      '--user-data-dir=' + profile,
+      '--user-data-dir=' + profile.replace('User Data', 'User\tData'),
+      flag + ' --user-data-dir=other',
+      '--user-data-dir=other ' + flag,
+      flag + ' /user-data-dir=other',
+      '-- ' + flag,
+      '--other="text --user-data-dir=' + profile + '"',
+      flag + ' "--type=renderer"',
+      flag + ' "unterminated',
+    ];
+    const rows = lines.map((args, pid) => ({pid, commandLine: '"C:\\Program Files\\Chrome\\chrome.exe" ' + args}));
+    expect(pickProfileHolders(rows, profile)).toEqual([]);
+    const valid = {pid: 11, commandLine: 'chrome.exe --user-data-dir=F:\\Chrome\\User Data'};
+    expect(pickProfileHolders([valid], 'F:\\Chrome\\User')).toEqual([valid]);
   });
 
   it.each(['edge', 'different-profile', 'unknown-profile'])('专属模式拒绝端口冲突 %s，不能查询或移动窗口', async kind => {

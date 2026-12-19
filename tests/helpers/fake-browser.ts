@@ -10,6 +10,8 @@
  * 改它的行为（页面表、求值回什么、导航拖多久、建窗口失败……）。
  */
 import { createServer, type Server, type IncomingMessage } from 'node:http';
+import { basename } from 'node:path';
+import { statSync } from 'node:fs';
 import { createHash } from 'node:crypto';
 import type { AddressInfo, Socket } from 'node:net';
 
@@ -81,6 +83,7 @@ interface CdpMessage {
 export async function fakeBrowser(): Promise<FakeBrowser> {
   let seq = 0;
   let sessionSeq = 0;
+  let mounted: Array<{ name: string; size: number }> = [];
   /** sessionId → targetId：会话级的求值要知道自己在哪个页面上。 */
   const sessions = new Map<string, string>();
 
@@ -209,12 +212,13 @@ export async function fakeBrowser(): Promise<FakeBrowser> {
       case 'DOM.resolveNode':
         return { result: { object: { objectId: 'file' } } };
       case 'Runtime.callFunctionOn':
-        return { result: { result: { value: { disabled: false, multiple: true, count: controls.uploads.at(-1)?.count ?? 0 } } } };
+        return { result: { result: { value: { disabled: false, multiple: true, files: mounted } } } };
       case 'Runtime.releaseObject':
         return { result: {} };
       case 'DOM.setFileInputFiles': {
         if (params.nodeId !== 2) return { error: { code: -32000, message: 'Invalid nodeId' } };
         const files = Array.isArray(params.files) ? params.files : [];
+        mounted = files.map(file => ({name: basename(file), size: statSync(file).size}));
         controls.uploads.push({ selector: '', count: files.length });
         return { result: {} };
       }

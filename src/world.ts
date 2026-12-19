@@ -223,7 +223,7 @@ export const BROWSER_TYPE_TOOL: ToolSpec = {
     properties: {
       target: { type: 'string' },
       selector: { type: 'string', description: 'CSS selector of the field.' },
-      value: { type: 'string', description: 'Text to put in, or the option of a select.' },
+      value: { type: 'string', description: 'Text to enter. For select, exact value takes priority, then a unique label. Ambiguous matches fail.' },
       submit: { type: 'boolean', description: 'Submit after typing.' },
     },
     required: ['target', 'selector', 'value'],
