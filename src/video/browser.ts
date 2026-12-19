@@ -72,7 +72,7 @@ export interface SubtitleTrack {
 
 export interface VideoBrowserOptions {
   cfg: VideoConfig;
-  acquire: (requested?: string) => Promise<{ targetId: string; browserURL: string }>;
+  acquire: (requested?: string, signal?: AbortSignal) => Promise<{ targetId: string; browserURL: string }>;
   touch: (targetId: string) => void;
   log: () => Logger | null;
   /** The main frame navigated; `byWorld` is true when a World tool asked for it. */
@@ -117,17 +117,20 @@ export class VideoBrowser {
     if (b) await b.disconnect().catch(() => {});
   }
 
-  async bind(targetId: string): Promise<void> {
+  async bind(targetId: string, signal?: AbortSignal): Promise<void> {
+    signal?.throwIfAborted();
     await this.stop();
+    signal?.throwIfAborted();
     this.requested = targetId;
-    await this.ensure();
+    await this.ensure(signal);
   }
 
-  async ensure(): Promise<Page> {
+  async ensure(signal?: AbortSignal): Promise<Page> {
+    signal?.throwIfAborted();
     if (this.page && !this.page.isClosed() && this.browser?.connected) return this.page;
     if (!this.starting) {
       const revision = this.revision;
-      const pending = this.open().catch(async error => {
+      const pending = this.open(signal).catch(async error => {
         if (this.revision === revision) await this.stop();
         throw error;
       }).finally(() => {
@@ -138,9 +141,10 @@ export class VideoBrowser {
     return this.starting;
   }
 
-  private async open(): Promise<Page> {
+  private async open(signal?: AbortSignal): Promise<Page> {
     const revision = this.revision;
-    const lease = await this.opts.acquire(this.requested);
+    const lease = await this.opts.acquire(this.requested, signal);
+    signal?.throwIfAborted();
     if (revision !== this.revision) throw new BrowserRefusal('视频会话已经结束');
     const endpoint = lease.browserURL.startsWith('ws:') ? {browserWSEndpoint: lease.browserURL} : {browserURL: lease.browserURL};
     const browser = await puppeteer.connect({...endpoint, defaultViewport: null});
@@ -255,8 +259,9 @@ export class VideoBrowser {
 
   /* ---------- navigation ---------- */
 
-  async goto(url: string): Promise<void> {
-    const page = await this.ensure();
+  async goto(url: string, signal?: AbortSignal): Promise<void> {
+    const page = await this.ensure(signal);
+    signal?.throwIfAborted();
     this.playerInfoCid = 0;
     if(this.targetId) this.opts.touch(this.targetId);
     this.ownNavUntil = Date.now() + OWN_NAV_WINDOW_MS;
@@ -348,8 +353,9 @@ export class VideoBrowser {
   }
 
   /** Clicks the quality menu item whose label contains `want` (the audience sees the menu flash); false when there is none. */
-  async setQuality(want: string): Promise<boolean> {
-    const page = await this.ensure();
+  async setQuality(want: string, signal?: AbortSignal): Promise<boolean> {
+    const page = await this.ensure(signal);
+    signal?.throwIfAborted();
     return this.withDeadline(page.evaluate((w) => {
       const items = Array.from(document.querySelectorAll<HTMLElement>('.bpx-player-ctrl-quality-menu-item'));
       const hit = items.find((el) => el.innerText.replace(/\s+/g, '').includes(w.replace(/\s+/g, '')));
@@ -359,16 +365,19 @@ export class VideoBrowser {
     }, want), '切换画质');
   }
 
-  async setWebFullscreen(on: boolean): Promise<void> {
-    const page = await this.ensure();
+  async setWebFullscreen(on: boolean, signal?: AbortSignal): Promise<void> {
+    const page = await this.ensure(signal);
+    signal?.throwIfAborted();
     const now = (await this.playback())?.webFullscreen ?? false;
+    signal?.throwIfAborted();
     if (now === on) return;
     await this.withDeadline(page.evaluate(() => { (document.querySelector('.bpx-player-ctrl-web') as HTMLElement | null)?.click(); }), '网页全屏');
   }
 
   /** Starts playback; the play() promise is not awaited, the poll sees whether frames arrive. */
-  async play(fromSec?: number): Promise<void> {
-    const page = await this.ensure();
+  async play(fromSec?: number, signal?: AbortSignal): Promise<void> {
+    const page = await this.ensure(signal);
+    signal?.throwIfAborted();
     await this.withDeadline(page.evaluate((from) => {
       const v = document.querySelector('video');
       if (!v) throw new Error('页面上没有播放器');
@@ -377,13 +386,15 @@ export class VideoBrowser {
     }, fromSec), '播放');
   }
 
-  async pause(): Promise<void> {
-    const page = await this.ensure();
+  async pause(signal?: AbortSignal): Promise<void> {
+    const page = await this.ensure(signal);
+    signal?.throwIfAborted();
     await this.withDeadline(page.evaluate(() => { document.querySelector('video')?.pause(); }), '暂停');
   }
 
-  async seek(sec: number): Promise<void> {
-    const page = await this.ensure();
+  async seek(sec: number, signal?: AbortSignal): Promise<void> {
+    const page = await this.ensure(signal);
+    signal?.throwIfAborted();
     await this.withDeadline(page.evaluate((s) => { const v = document.querySelector('video'); if (v) v.currentTime = s; }, sec), '跳转');
   }
 
@@ -480,8 +491,9 @@ export class VideoBrowser {
   }
 
   /** Scrolls the card for `bvid` into view so the audience sees what is about to open. */
-  async revealVideo(bvid: string): Promise<boolean> {
-    const page = await this.ensure();
+  async revealVideo(bvid: string, signal?: AbortSignal): Promise<boolean> {
+    const page = await this.ensure(signal);
+    signal?.throwIfAborted();
     const shown = await page.evaluate((id) => {
       const a = document.querySelector<HTMLAnchorElement>(`a[href*="/video/${id}"]`);
       if (!a) return false;
@@ -493,14 +505,16 @@ export class VideoBrowser {
   }
 
   /** Scrolls to the comment section and reads loaded comments through the component's shadow roots. */
-  async readComments(count: number): Promise<Array<{ user: string; likes: string; text: string }>> {
-    const page = await this.ensure();
+  async readComments(count: number, signal?: AbortSignal): Promise<Array<{ user: string; likes: string; text: string }>> {
+    const page = await this.ensure(signal);
+    signal?.throwIfAborted();
     await page.evaluate(() => { (document.querySelector('#comment, bili-comments, #commentapp') as HTMLElement | null)?.scrollIntoView({ behavior: 'smooth', block: 'start' }); });
     // the component loads once it is in view; poll for it instead of guessing a delay
     // (a string, not a function: the TS loader wraps inner functions in helpers the page does not have)
     let out: Array<{ user: string; likes: string; text: string }> = [];
     for (let i = 0; i < 15 && !out.length; i++) {
       await new Promise((r) => setTimeout(r, 1000));
+      signal?.throwIfAborted();
       // the section loads on an intersection observer; keep nudging the scroll so it fires
       await page.evaluate(() => { (document.querySelector('#comment, bili-comments, #commentapp') as HTMLElement | null)?.scrollIntoView({ block: 'start' }); window.scrollBy(0, 80); }).catch(() => {});
       out = await page.evaluate(`(${READ_COMMENTS})(${count})`) as typeof out;

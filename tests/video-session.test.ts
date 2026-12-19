@@ -57,10 +57,11 @@ let player: Player;
 let host: FakeHost;
 let cfg: typeof VIDEO_DEFAULTS;
 let present: ReturnType<typeof vi.fn>;
+let closePage: ReturnType<typeof vi.fn<() => Promise<boolean>>>;
 
-async function call(name: string, args: Record<string,unknown> = {}) {
+async function call(name: string, args: Record<string,unknown> = {}, signal?: AbortSignal) {
   const tool = session.tools().find(t=>t.name === 'browser_video_'+name)!;
-  const pending = tool.handler(args, {} as never);
+  const pending = tool.handler(args, {signal} as never);
   await vi.advanceTimersByTimeAsync(700);
   return pending as Promise<{text:string; failed?:boolean}>;
 }
@@ -85,10 +86,11 @@ beforeEach(async () => {
   host = new FakeHost();
   cfg = structuredClone(VIDEO_DEFAULTS);
   present = vi.fn(async () => '窗口已展示');
+  closePage = vi.fn(async () => true);
   session = new BilibiliSession({
     cfg,timezone:'Asia/Shanghai', present,
     acquire:async () => ({targetId:'video-1',browserURL:'http://127.0.0.1:1'}),
-    touch:() => {},close:async () => {},
+    touch:() => {},close:closePage,
     createBrowser:opts => { player = new Player(opts); return player as unknown as VideoPage; },
   });
   await session.start(host);
@@ -96,6 +98,85 @@ beforeEach(async () => {
 afterEach(async () => { await session.stop(); vi.useRealTimers(); });
 
 describe('Browser Bilibili session', () => {
+  it('面板关页失败可重试，借来的页面只暂停和解绑', async () => {
+    await watching();
+    closePage.mockRejectedValueOnce(new Error('close rejected'));
+    await expect(panel('player','browser-close')).rejects.toThrow('close rejected');
+    expect(session.protects('video-1')).toBe(true);
+    await panel('player','browser-close');
+    expect(session.targetId).toBeNull();
+    await watching();
+    closePage.mockResolvedValueOnce(false);
+    await expect(panel('player','browser-close')).rejects.toThrow('请手动关闭');
+    expect(player.paused).toBe(true);
+    expect(session.targetId).toBeNull();
+  });
+
+  it('播放请求已发出后取消，不启动新观察或自动抬窗', async () => {
+    await call('open',{target:'BV1234567890'});
+    cfg.autoBringToFront = true;
+    const ctrl = new AbortController();
+    const play = player.play.bind(player);
+    vi.spyOn(player,'play').mockImplementationOnce(async () => {await play(); ctrl.abort();});
+    await call('play',{},ctrl.signal);
+    await vi.advanceTimersByTimeAsync(20_000);
+    expect(host.deferred).toHaveLength(0);
+    expect(present).not.toHaveBeenCalled();
+  });
+
+  it('关闭被拒绝时仍能暂停原视频，重试成功才解绑并清空进度', async () => {
+    await watching();
+    await expect(session.mutateTarget('video-1', async () => {throw new Error('close rejected');})).rejects.toThrow('close rejected');
+    expect(session.protects('video-1')).toBe(true);
+    expect((await call('pause')).failed).toBeFalsy();
+    expect(player.paused).toBe(true);
+    await session.mutateTarget('video-1', async () => {});
+    expect(await panel('player','state')).toMatchObject({mode:'idle', playback:null});
+  });
+
+  it('打开无效列表序号或站外地址不会打断观看', async () => {
+    await watching();
+    for (const target of ['9','https://example.org/']) {
+      expect((await call('open',{target})).failed).toBe(true);
+      expect(player.paused).toBe(false);
+      expect(session.protects('video-1')).toBe(true);
+    }
+  });
+
+  it('全屏切换期间取消，不再播放、观察或抬窗', async () => {
+    await call('open',{target:'BV1234567890'});
+    cfg.autoBringToFront = true;
+    const ctrl = new AbortController();
+    vi.spyOn(player,'setWebFullscreen').mockImplementationOnce(async () => ctrl.abort());
+    await call('play',{},ctrl.signal);
+    expect(player.paused).toBe(true);
+    expect(session.protects('video-1')).toBe(false);
+    expect(present).not.toHaveBeenCalled();
+  });
+
+  it('读取进度时取消跳转，不改变进度或恢复播放', async () => {
+    await watching();
+    await call('pause');
+    const ctrl = new AbortController();
+    const playback = player.playback.bind(player);
+    vi.spyOn(player,'playback').mockImplementationOnce(async () => {ctrl.abort(); return playback();});
+    const seek = vi.spyOn(player,'seek');
+    await call('seek',{toSec:50},ctrl.signal);
+    expect(seek).not.toHaveBeenCalled();
+    expect(player.paused).toBe(true);
+  });
+
+  it('退出观看时取消视频搜索，不发出查询导航', async () => {
+    await watching();
+    const ctrl = new AbortController();
+    vi.spyOn(player,'setWebFullscreen').mockImplementationOnce(async () => ctrl.abort());
+    const go = vi.spyOn(player,'goto');
+    const pending = call('search',{keyword:'fixture'},ctrl.signal);
+    await vi.advanceTimersByTimeAsync(3000);
+    await pending;
+    expect(go).not.toHaveBeenCalled();
+  });
+
   const scan = async () => {
     const qr = (session as unknown as {qr: {f: typeof fetch}}).qr;
     qr.f = async input => String(input).includes('generate')
@@ -177,7 +258,7 @@ describe('Browser Bilibili session', () => {
     expect(present).not.toHaveBeenCalled();
     expect(await panel('player', 'state')).toMatchObject({ autoBringToFront: false, canPresent: true });
     expect(await panel('player', 'browser-show')).toMatchObject({ message: '窗口已展示' });
-    expect(present).toHaveBeenCalledWith('video-1', 'operator');
+    expect(present).toHaveBeenCalledWith('video-1', 'operator', undefined);
     expect(host.events.some(e => e.text.includes('操作员手动展示'))).toBe(true);
   });
 
@@ -185,7 +266,7 @@ describe('Browser Bilibili session', () => {
     cfg.autoBringToFront = true;
     await watching();
     expect(present).toHaveBeenCalledTimes(1);
-    expect(present).toHaveBeenCalledWith('video-1', 'bot');
+    expect(present).toHaveBeenCalledWith('video-1', 'bot', undefined);
     await call('play');
     expect(present).toHaveBeenCalledTimes(1);
     await call('pause');

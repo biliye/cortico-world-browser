@@ -50,6 +50,12 @@ try {
     onDanmaku:entries => {received.danmaku.push(...entries.map(e=>e.content));},
   });
   await video.ensure();
+  const cancelled = new AbortController();
+  const before = page.url();
+  const navigation = video.goto(before + 'cancelled', cancelled.signal);
+  cancelled.abort();
+  await assert.rejects(navigation, {name:'AbortError'});
+  assert.equal(page.url(),before,'cancelled navigation must not reach the page');
   assert.equal((await browser.pages()).length,count,'binding must preserve every other page');
   assert.equal(await untouched.title(),'Keep this page');
   await page.bringToFront();
@@ -66,6 +72,11 @@ try {
     await new Promise(resolve=>setTimeout(resolve,150));
   });
   const frame = await video.sample(640,360,0.8);
+  const pause = new AbortController();
+  const pendingPause = video.pause(pause.signal);
+  pause.abort();
+  await assert.rejects(pendingPause, {name:'AbortError'});
+  assert.equal((await video.playback())?.paused,false);
   assert(frame && frame.gray.length === 64*36 && frame.jpeg.length > 100);
   const image = await video.frame(640,360,0.8);
   assert(image && image.width > 0);

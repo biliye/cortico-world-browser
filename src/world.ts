@@ -396,18 +396,19 @@ export class BrowserWorld implements World {
     });
     this.video = new BilibiliSession({
       cfg: cfg.video, timezone: opts.timezone,
-      acquire: requested => this.acquireVideoPage(requested),
+      acquire: (requested, signal) => this.acquireVideoPage(requested, signal),
       touch: target => this.touch(target),
-      present: this.own ? async (target, by) => {
-        const outcome = await this.focus({ target }, by === 'operator');
+      present: this.own ? async (target, by, signal) => {
+        const outcome = await this.focus({ target }, by === 'operator', signal);
         if (typeof outcome === 'string') return outcome;
         if (outcome.failed) throw new Error(outcome.text);
         return outcome.text;
       } : undefined,
       close: async target => {
-        if (!this.mine.has(target)) throw new Error('这个页面不是 Browser 开的，请手动关闭；已经停止观看。');
+        if (!this.mine.has(target)) return false;
         await this.engine.close(target, this.timeout());
         this.mine.delete(target); this.seen.delete(target);
+        return true;
       },
     });
   }
@@ -662,8 +663,10 @@ export class BrowserWorld implements World {
   }
 
   /** 给视频模块领一个页面：要么核验它点名的那个 target，要么建一个 about:blank 的窗口。 */
-  private async acquireVideoPage(requested?: string): Promise<{targetId: string; browserURL: string}> {
+  private async acquireVideoPage(requested?: string, signal?: AbortSignal): Promise<{targetId: string; browserURL: string}> {
+    signal?.throwIfAborted();
     const problem = await this.ensureReady();
+    signal?.throwIfAborted();
     if (problem) throw new Error(problem);
     const port = this.engine.browserPort;
     if (!port || (this.own && port !== this.opts.cfg.ownBrowserPort)) throw new Error('没有可核验的浏览器调试端口');
@@ -673,9 +676,17 @@ export class BrowserWorld implements World {
       const page = (await this.engine.targets(this.timeout())).find(p => p.targetId === targetId);
       if (!page || !isBilibili(page.url)) throw new Error('指定 target 不存在或不是 B 站页面');
     } else {
-      const created = await createWindow(endpoint, 'about:blank', this.timeout());
+      const created = await createWindow(endpoint, 'about:blank', this.timeout(), signal);
       targetId = created.targetId;
       this.mine.set(targetId, Date.now());
+      if (signal?.aborted) {
+        try {
+          await this.engine.close(targetId, 3000);
+          this.mine.delete(targetId);
+          this.seen.delete(targetId);
+        } catch { /* 保留归属，交给闲置回收。 */ }
+        signal.throwIfAborted();
+      }
     }
     return {targetId, browserURL: endpoint};
   }
