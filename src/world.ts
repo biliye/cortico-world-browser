@@ -1211,7 +1211,7 @@ export class BrowserWorld implements World {
         sort: str(args.sort) === 'visits' || str(args.sort) === 'recent' ? (str(args.sort) as 'recent' | 'visits') : undefined,
       },
       // 专属实例模式：查的是她自己那个 profile（Chrome 布局，在她的"家"下面）。
-      { ownHome: this.own ? this.opts.cfg.ownBrowserHome.trim() : undefined },
+      { ownHome: this.own?.home },
       FIND_URL_TIMEOUT_MS,
       ctx.signal,
     );

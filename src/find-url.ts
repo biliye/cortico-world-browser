@@ -11,8 +11,9 @@
  */
 import { copyFileSync, existsSync, readFileSync, unlinkSync } from 'node:fs';
 import { homedir, tmpdir } from 'node:os';
-import { join } from 'node:path';
+import { isAbsolute, join } from 'node:path';
 import { createRequire } from 'node:module';
+import { chromeProfileDir } from './own-browser.ts';
 
 const WEBKIT_EPOCH_DIFF_US = 11644473600000000n; // 1601→1970 的微秒差
 
@@ -30,7 +31,7 @@ export interface FindUrlQuery {
 }
 
 export interface FindUrlContext {
-  /** 专属实例模式：查她自己的 profile（这个目录下的 `Google/Chrome/User Data`）。 */
+  /** 专属实例构造时固定的绝对目录。仅共享模式传 undefined。 */
   ownHome?: string;
 }
 
@@ -175,8 +176,10 @@ function parseSince(raw: string): Date {
 function dataDirs(ownHome?: string): DataDir[] {
   // 专属实例模式：她那个 profile 按 Chrome 的布局住在 <home>/Google/Chrome/User Data，
   // 只查她（她家里没有 Edge，原先靠 LOCALAPPDATA 重定向间接保证的也是这件事）。
-  if (ownHome && ownHome.trim() !== '') {
-    return [{ id: 'chrome', label: 'Chrome', dir: join(ownHome.trim(), 'Google', 'Chrome', 'User Data') }];
+  if (ownHome !== undefined) {
+    // 专属目录缺失时不能退回日常浏览器，也不能按检索时的 cwd 猜测位置。
+    if (!isAbsolute(ownHome)) return [];
+    return [{ id: 'chrome', label: 'Chrome', dir: chromeProfileDir(ownHome) }];
   }
   switch (process.platform) {
     case 'darwin':

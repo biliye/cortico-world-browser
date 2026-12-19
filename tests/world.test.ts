@@ -1311,7 +1311,7 @@ describe('点击开出来的新页面（2026-10-12 加的）', () => {
 const WEBKIT_FIX = 11644473600000000n;
 
 /** 一份真的会用 node:sqlite 造出来的 History 库 + 一个书签 JSON。 */
-function writeFindUrlFixture(root: string, profileNames: Array<[string, string]> = [['Default', 'Default']]): void {
+function writeFindUrlFixture(root: string, profileNames: Array<[string, string]> = [['Default', 'Default']], title = '内部系统'): void {
   const userDir = join(root, 'Google', 'Chrome', 'User Data');
   for (const [dir] of profileNames) {
     const profileDir = join(userDir, dir);
@@ -1321,7 +1321,7 @@ function writeFindUrlFixture(root: string, profileNames: Array<[string, string]>
         bookmark_bar: {
           type: 'folder', name: '书签栏',
           children: [
-            { type: 'url', name: '内部系统', url: 'https://intra.example.com/dash' },
+            { type: 'url', name: title, url: 'https://intra.example.com/dash' },
             { type: 'folder', name: '工作', children: [
               { type: 'url', name: '周报', url: 'https://intra.example.com/weekly' },
             ] },
@@ -1334,7 +1334,7 @@ function writeFindUrlFixture(root: string, profileNames: Array<[string, string]>
     const nowUs = BigInt(Date.now()) * 1000n + WEBKIT_FIX;
     const oldUs = BigInt(Date.now() - 10 * 86_400_000) * 1000n + WEBKIT_FIX;
     const insert = db.prepare('INSERT INTO urls (title, url, visit_count, last_visit_time) VALUES (?, ?, ?, ?)');
-    insert.run('内部系统首页', 'https://intra.example.com/dash', 3, nowUs);
+    insert.run(title + '首页', 'https://intra.example.com/dash', 3, nowUs);
     insert.run('很久以前看过的页', 'https://elsewhere.example.com/old', 1, oldUs);
     db.close();
   }
@@ -1344,6 +1344,39 @@ function writeFindUrlFixture(root: string, profileNames: Array<[string, string]>
 }
 
 describe('find-url（包内实现）', () => {
+  it('专属 World 切换工作目录后仍查询构造时的书签和历史', async () => {
+    const original = process.cwd();
+    const a = join(scratchDir, 'A');
+    const b = join(scratchDir, 'B');
+    writeFindUrlFixture(join(a, 'local'), undefined, 'fixture-A');
+    writeFindUrlFixture(join(b, 'local'), undefined, 'fixture-B');
+    try {
+      process.chdir(a);
+      const world = bareWorld({ ownBrowser: true, ownBrowserHome: 'local' });
+      for (const cwd of [a, b]) {
+        process.chdir(cwd);
+        for (const only of ['bookmarks', 'history']) {
+          const result = await call(world, 'browser_find_url', { only, keywords: ['fixture'] });
+          expect(result.failed).toBeFalsy();
+          expect(result.text).toContain('fixture-A');
+          expect(result.text).not.toContain('fixture-B');
+        }
+      }
+    } finally {
+      process.chdir(original);
+    }
+  });
+
+  it('专属目录为空或未解析时拒绝回退到日常目录', async () => {
+    vi.stubEnv('LOCALAPPDATA', scratchDir);
+    writeFindUrlFixture(scratchDir);
+    for (const ownHome of ['', 'local']) {
+      const result = await findUrl({keywords:['内部系统'], only:'bookmarks'}, {ownHome}, 5000);
+      expect(result.ok).toBe(false);
+      expect(result.output).not.toContain('intra.example.com');
+    }
+  });
+
   it('书签：关键词 AND、文件夹路径都进回执', async () => {
     writeFindUrlFixture(scratchDir);
     const out = await findUrl({ keywords: ['内部系统'] }, { ownHome: scratchDir }, 5000);

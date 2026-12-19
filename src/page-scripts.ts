@@ -28,18 +28,21 @@ const READ_SOURCE = `(selector, maxChars) => {
       label.text = text.slice(0, labelLimit + 1);
     }
   };
-  const addText = (value) => {
+  const addText = (value, inLink) => {
     appendLabel(value);
     if (truncated) return;
-    const text = String(value ?? '').replace(/\\s+/g, ' ').trim();
+    const raw = String(value ?? '').replace(/\\s+/g, ' ');
+    if (inLink && !separator && raw.startsWith(' ')) separator = ' ';
+    const text = raw.trim();
     if (!text) return;
     const chunk = (buf ? separator : '') + text;
     const remaining = maxChars - buf.length;
     truncated = chunk.length > remaining;
     buf += chunk.slice(0, remaining);
-    separator = ' ';
+    separator = inLink && !raw.endsWith(' ') ? '' : ' ';
   };
-  const visit = (node, depth) => {
+  // 是否位于链接内与这个 URL 是否还需要记录是两件事。
+  const visit = (node, depth, linkStyle = null) => {
     if (done()) return;
     if (depth > 128) {
       for (const label of active) label.clipped = true;
@@ -49,7 +52,7 @@ const READ_SOURCE = `(selector, maxChars) => {
       // 同源 iframe 的 Document 与开放的 ShadowRoot。
       for (const child of node.childNodes) {
         if (done()) break;
-        visit(child, depth + 1);
+        visit(child, depth + 1, linkStyle);
       }
       return;
     }
@@ -58,28 +61,29 @@ const READ_SOURCE = `(selector, maxChars) => {
       const tag = el.tagName.toLowerCase();
       if (tag === 'script' || tag === 'style' || tag === 'noscript' || tag === 'template' || tag === 'svg') return;
       const anchor = tag === 'a' && el.href;
-      if (anchor || active.length) {
-        const style = el.ownerDocument.defaultView.getComputedStyle(el);
-        // slot 通常为 display:contents，自身没有盒子，仍需遍历实际分配的内容。
-        if (el.hidden || style.display === 'none' || style.visibility !== 'visible' ||
-            style.opacity === '0' || style.contentVisibility === 'hidden' ||
-            (style.display !== 'contents' && !el.checkVisibility({opacityProperty:true}))) return;
-      }
-      const isBlock = blocks.indexOf(' ' + tag + ' ') >= 0;
-      if (isBlock) { separator = '\\n'; appendLabel(' '); }
+      const style = anchor || linkStyle ? el.ownerDocument.defaultView.getComputedStyle(el) : null;
+      // display:none 等隐藏整棵子树。visibility 可被后代覆盖，只在读文本时判断。
+      if (style && (el.hidden || style.display === 'none' || style.opacity === '0' ||
+          style.contentVisibility === 'hidden' ||
+          (style.display !== 'contents' && !el.checkVisibility({opacityProperty:true})))) return;
+
+      // Chrome 会把 flex/grid 的直接子项计算为块级盒子。行内节点和 slot 不人为断词。
+      const block = style ? tag === 'br' || /^(block|flex|grid|flow-root|list-item|table.*)$/.test(style.display)
+        : blocks.indexOf(' ' + tag + ' ') >= 0;
+      if (block) { separator = style ? ' ' : '\\n'; appendLabel(' '); }
       const label = anchor && !truncated && !seen.has(el.href) && links.length < 21
         ? {text:'', clipped:false} : null;
       if (label) active.push(label);
       if (el.shadowRoot) {
-        visit(el.shadowRoot, depth + 1);
+        visit(el.shadowRoot, depth + 1, style);
       } else if (tag === 'iframe' || tag === 'frame') {
-        try { const doc = el.contentDocument; if (doc?.body) visit(doc.body, depth + 1); } catch (err) {}
+        try { const doc = el.contentDocument; if (doc?.body) visit(doc.body, depth + 1, style); } catch (err) {}
       } else {
         // flatten 会在没有分配时展开备用内容，宿主的其他子节点不再重复遍历。
         const children = tag === 'slot' && el.getRootNode().host ? el.assignedNodes({ flatten: true }) : el.childNodes;
         for (const child of children) {
           if (done()) break;
-          visit(child, depth + 1);
+          visit(child, depth + 1, style);
         }
       }
       if (label) {
@@ -87,10 +91,13 @@ const READ_SOURCE = `(selector, maxChars) => {
         const text = label.clipped ? label.text.slice(0, labelLimit - 1).trimEnd() + '…' : label.text.trimEnd();
         if (text && !seen.has(el.href) && links.length < 21) { seen.add(el.href); links.push({text, url:el.href}); }
       }
-      if (isBlock) { separator = '\\n'; appendLabel(' '); }
+      if (block) { separator = style ? ' ' : '\\n'; appendLabel(' '); }
+      else if (anchor && !linkStyle) separator = ' ';
       return;
     }
-    if (node.nodeType === 3) addText(node.nodeValue);
+    if (node.nodeType === 3 && (!linkStyle || linkStyle.visibility === 'visible')) {
+      addText(node.nodeValue, !!linkStyle);
+    }
   };
   visit(root, 0);
   out.text = buf.trimEnd();

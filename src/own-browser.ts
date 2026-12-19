@@ -288,6 +288,11 @@ export class OwnBrowser {
     this.opts = { ...opts, home: home ? resolve(home) : '' };
   }
 
+  /** 构造时固定的专属目录，书签和历史也必须从这里查找。 */
+  get home(): string {
+    return this.opts.home;
+  }
+
   /** 只在自己 spawn 成功后才为真；复用来的实例不动它。 */
   get owned(): boolean {
     return this.child !== null;

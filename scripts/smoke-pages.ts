@@ -172,6 +172,21 @@ try {
       <a href="#three"><span style="visibility:hidden">Old</span>New</a>
       <a href="#four" hidden>Hidden</a>
     </div>
+    <div id="layout">
+      <a href="#flex" style="display:flex"><span>Plan 1</span><span>2 seats</span></a>
+      <a href="#grid" style="display:grid"><span>Plan 1</span><span>2 seats</span></a>
+      <a href="#block"><span style="display:block">Order 1</span><span style="display:block">2 items</span></a>
+      <a href="#inline"><span>Can</span><em>cel</em></a>
+    </div>
+    <div id="visibility">
+      <a href="#visible" style="visibility:hidden">Hidden<span style="visibility:visible">Visible</span></a>
+      <a href="#none" style="display:none"><span style="visibility:visible">Still hidden</span></a>
+      <a href="#duplicate"><span hidden>regular</span>Sale</a>
+      <a href="#duplicate"><span hidden>old price</span>New</a>
+    </div>
+    <div id="overLimit">${Array.from({length:21}, (_, i) => '<a href="#n' + i + '">A</a>').join('')}
+      <a href="#extra"><span hidden>Secret</span>Final</a>
+    </div>
     <div id="limit">${'x'.repeat(196)}<a href="#test">Pay <span>later</span></a></div>
     <div id="long"><a href="#long">${'y'.repeat(130)}</a></div>
     <form onsubmit="event.preventDefault(); times.push(new FormData(this).get('when'))">
@@ -182,6 +197,16 @@ try {
     return result.links.map(link => link.text);
   };
   assert.deepEqual(await labels('#labels'), ['Cancel', '$24', 'New']);
+  assert.deepEqual(await labels('#layout'), ['Plan 1 2 seats', 'Plan 1 2 seats', 'Order 1 2 items', 'Cancel']);
+  assert.equal((await evaluate(readExpression('#layout', 200)) as {text:string}).text,
+    'Plan 1 2 seats Plan 1 2 seats Order 1 2 items Cancel');
+  const visible = await evaluate(readExpression('#visibility', 200)) as {text:string; links:{text:string}[]};
+  assert.deepEqual(visible.links.map(link => link.text), ['Visible', 'Sale']);
+  assert.equal(visible.text, 'Visible Sale New');
+  const capped = await evaluate(readExpression('#overLimit', 200)) as {text:string; links:unknown[]};
+  assert.equal(capped.links.length, 21);
+  assert.doesNotMatch(capped.text, /Secret/);
+  assert.match(capped.text, /Final$/);
   assert.deepEqual(await labels('#limit'), ['Pay later']);
   assert.deepEqual(await labels('#limit', 400), ['Pay later']);
   assert.equal((await evaluate(readExpression('#limit', 200)) as {truncated:boolean}).truncated, true);
