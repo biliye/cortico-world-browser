@@ -16,8 +16,9 @@
  */
 import { spawn, type ChildProcess } from 'node:child_process';
 import { existsSync, mkdirSync } from 'node:fs';
-import { join } from 'node:path';
+import { join, resolve } from 'node:path';
 import type { Logger } from 'cortico/core/types.ts';
+import { tcpAlive } from './browser-discovery.ts';
 import { raiseBrowserWindow, type RaiseResult } from './window-raise.ts';
 
 const sleep = (ms: number) => new Promise<void>((resolve) => setTimeout(resolve, ms));
@@ -71,6 +72,7 @@ export function ownBrowserArgs(opts: OwnBrowserOptions): string[] {
   const args = [
     `--user-data-dir=${chromeProfileDir(opts.home)}`,
     `--remote-debugging-port=${opts.cdpPort}`,
+    '--enable-automation', // Browser.getBrowserCommandLine 需要此开关才能核对 profile。
     '--remote-allow-origins=*',
     '--window-position=-32000,-32000',
     '--window-size=1100,800',
@@ -90,6 +92,7 @@ export function ownBrowserArgs(opts: OwnBrowserOptions): string[] {
 }
 
 interface VersionInfo {
+  browser: string;
   wsUrl: string;
 }
 
@@ -207,18 +210,36 @@ function killProcessTree(pid: number): Promise<void> {
 /** 从浏览器自己的 HTTP 口读 `/json/version`。 */
 async function readVersion(cdpPort: number, timeoutMs: number): Promise<VersionInfo | null> {
   try {
-    const res = await fetch(`http://127.0.0.1:${cdpPort}/json/version`, { signal: AbortSignal.timeout(timeoutMs) });
+    const res = await fetch(`http://127.0.0.1:${cdpPort}/json/version`, { redirect: 'error', signal: AbortSignal.timeout(timeoutMs) });
     if (!res.ok) return null;
-    const body = (await res.json()) as { webSocketDebuggerUrl?: unknown };
+    const body = (await res.json()) as { webSocketDebuggerUrl?: unknown; Browser?: unknown };
     const wsUrl = typeof body.webSocketDebuggerUrl === 'string' ? body.webSocketDebuggerUrl : '';
     if (!wsUrl) return null;
-    return { wsUrl };
+    return { wsUrl, browser: typeof body.Browser === 'string' ? body.Browser : '' };
   } catch {
     return null;
   }
 }
 
 export class OwnBrowser {
+  private generation = 0;
+
+  /** 只按本次发现的浏览器 WebSocket 核验，不能再用端口重新发现另一个实例。 */
+  async verify(version: VersionInfo): Promise<void> {
+    const conflict = new Error(`调试端口 ${this.opts.cdpPort} 冲突或无法核验专属 Chrome 的 profile，请检查端口和目录，旧实例需完全退出后重开`);
+    if (!/^Chrome\//.test(version.browser) ||
+        !version.wsUrl.startsWith(`ws://127.0.0.1:${this.opts.cdpPort}/devtools/browser/`)) throw conflict;
+    const result = await withCdp(version.wsUrl, PROBE_TIMEOUT_MS, call => call('Browser.getBrowserCommandLine'))
+      .catch(() => null) as { arguments?: unknown } | null;
+    const args = result?.arguments;
+    if (!Array.isArray(args)) throw conflict;
+    const prefix = '--user-data-dir=';
+    const profiles = args.filter((arg): arg is string => typeof arg === 'string' && arg.startsWith(prefix));
+    const normalize = (path: string) => process.platform === 'win32' ? normalizeWinPath(resolve(path)) : resolve(path);
+    if (profiles.length !== 1 || !profiles[0].slice(prefix.length) ||
+        normalize(profiles[0].slice(prefix.length)) !== normalize(chromeProfileDir(this.opts.home))) throw conflict;
+  }
+
   private child: ChildProcess | null = null;
   private lastError = '';
 
@@ -250,12 +271,20 @@ export class OwnBrowser {
    * World 整个消失（与引擎那一路一致）。
    */
   async ensure(log: Logger, timeoutMs: number): Promise<string | null> {
-    const existing = await this.probe();
-    if (existing) {
-      log.info('复用已在运行的她的浏览器', { endpoint: this.cdpEndpoint(), ws: existing.wsUrl });
-      await this.parkWindows(log);
+    const generation = this.generation;
+    const prepare = async (version: VersionInfo) => {
+      try { await this.verify(version); } catch (error) { return describe(error); }
+      if (generation !== this.generation) return '浏览器已停止';
+      await this.parkWindows(log, version.wsUrl);
       return null;
+    };
+    const existing = await this.probe();
+    if (generation !== this.generation) return '浏览器已停止';
+    if (existing) return prepare(existing);
+    if (await tcpAlive(this.opts.cdpPort)) {
+      return `调试端口 ${this.opts.cdpPort} 已占用，无法核验专属 Chrome，请检查端口冲突`;
     }
+    if (generation !== this.generation) return '浏览器已停止';
 
     const exe = this.opts.exePath.trim();
     if (!exe) return '没配 worlds.browser.ownBrowserExe（浏览器可执行文件的路径）';
@@ -268,7 +297,8 @@ export class OwnBrowser {
       return `建不了她的浏览器目录：${describe(err)}`;
     }
 
-    await this.clearStaleProfileHolders(log);
+    await this.clearStaleProfileHolders(log, generation);
+    if (generation !== this.generation) return '浏览器已停止';
 
     const args = ownBrowserArgs(this.opts);
     try {
@@ -299,10 +329,8 @@ export class OwnBrowser {
     const deadline = Date.now() + Math.max(2000, timeoutMs);
     while (Date.now() < deadline) {
       const info = await readVersion(this.opts.cdpPort, PROBE_TIMEOUT_MS);
-      if (info) {
-        await this.parkWindows(log);
-        return null;
-      }
+      if (generation !== this.generation) return '浏览器已停止';
+      if (info) return prepare(info);
       await sleep(READY_POLL_MS);
     }
     const holders =
@@ -325,7 +353,7 @@ export class OwnBrowser {
    * 只认主进程（子进程带 `--type=`），且只动没带调试端口或管道的那些：上一次启动可能还在
    * 开端口，带了口子的进程留给它自己起完。
    */
-  private async clearStaleProfileHolders(log: Logger): Promise<void> {
+  private async clearStaleProfileHolders(log: Logger, generation: number): Promise<void> {
     if (process.platform !== 'win32') return;
     const profileDir = chromeProfileDir(this.opts.home);
     if (isDefaultChromeProfile(profileDir)) return;
@@ -335,7 +363,10 @@ export class OwnBrowser {
     log.warn?.('她的 profile 被一个没带调试口的 Chrome 占着：先结束它再拉起', {
       pids: stale.map((row) => row.pid),
     });
-    for (const row of stale) await killProcessTree(row.pid);
+    for (const row of stale) {
+      if (generation !== this.generation) return;
+      await killProcessTree(row.pid);
+    }
     await sleep(300);
   }
 
@@ -347,9 +378,9 @@ export class OwnBrowser {
    * 停在屏幕里"的位置）——不收拾一下，重启就等于替她弹一次窗口到他屏幕上。
    * 顺手也把"上次 raise 过、一直留在屏幕内"的状态清掉。
    */
-  private async parkWindows(log: Logger): Promise<void> {
+  private async parkWindows(log: Logger, wsUrl: string): Promise<void> {
     try {
-      const moved = await parkWindowsOffscreen(this.opts.cdpPort, PROBE_TIMEOUT_MS * 2);
+      const moved = await parkWindowsOffscreen(wsUrl, PROBE_TIMEOUT_MS * 2);
       if (moved > 0) log.info('把她留在屏幕里的窗口挪回屏幕外', { moved });
     } catch (err) {
       // 挪不动不是致命错：她的窗口仍然能用，只是可能浮在他屏幕上。日志留一句就够。
@@ -359,6 +390,7 @@ export class OwnBrowser {
 
   /** 只关自己拉起的那个进程（连同它的子进程）。复用的实例不动。 */
   stop(): void {
+    this.generation++;
     const child = this.child;
     if (!child || child.pid === undefined) return;
     this.child = null;
@@ -380,8 +412,8 @@ export class OwnBrowser {
 /** 直连浏览器自己的 WebSocket 说几句 CDP。上游 13 个端点里没有这些，只能自己接。 */
 type CdpCall = (method: string, params?: Record<string, unknown>, sessionId?: string) => Promise<unknown>;
 
-async function withCdp<T>(cdpPort: number, timeoutMs: number, fn: (call: CdpCall) => Promise<T>): Promise<T> {
-  const version = await readVersion(cdpPort, timeoutMs);
+async function withCdp<T>(cdpPort: number | string, timeoutMs: number, fn: (call: CdpCall) => Promise<T>): Promise<T> {
+  const version = typeof cdpPort === 'string' ? { wsUrl: cdpPort } : await readVersion(cdpPort, timeoutMs);
   if (!version) throw new Error(`浏览器的调试口 ${cdpPort} 没响应`);
 
   const ws = new WebSocket(version.wsUrl);
@@ -455,7 +487,7 @@ async function visibilityOf(call: CdpCall, targetId: string): Promise<string> {
  *
  * 配合启动参数里的 `--window-position=-32000,-32000`，这个窗口连"盖到他屏幕上"都没有。
  */
-export async function createWindow(cdpPort: number, url: string, timeoutMs = 5000): Promise<{ targetId: string }> {
+export async function createWindow(cdpPort: number | string, url: string, timeoutMs = 5000): Promise<{ targetId: string }> {
   return withCdp(cdpPort, timeoutMs, async (call) => {
     const created = (await call('Target.createTarget', { url, newWindow: true, background: true })) as {
       targetId?: unknown;
@@ -480,7 +512,7 @@ const OFFSCREEN_TOP = -32000;
  * `--window-position` 只管启动那一刻 Chrome 自己开的窗口；重启时 Chrome 会把上次的窗口按
  * **保存下来的位置**恢复回来（可能是屏幕里），所以每次就绪之后顺手收拾一遍。
  */
-export async function parkWindowsOffscreen(cdpPort: number, timeoutMs = 5000): Promise<number> {
+export async function parkWindowsOffscreen(cdpPort: number | string, timeoutMs = 5000): Promise<number> {
   return withCdp(cdpPort, timeoutMs, async (call) => {
     const targets = (await call('Target.getTargets')) as { targetInfos?: Array<{ type?: unknown; targetId?: unknown }> };
     let moved = 0;
@@ -520,7 +552,7 @@ export async function parkWindowsOffscreen(cdpPort: number, timeoutMs = 5000): P
  * 所以最后那一步交给 Windows 自己做（`raiseBrowserWindow`）。
  */
 export async function showTarget(
-  cdpPort: number,
+  cdpPort: number | string,
   targetId: string,
   timeoutMs = 5000,
 ): Promise<{ visibility: string; raise: RaiseResult }> {
@@ -582,7 +614,7 @@ export async function activateTarget(
  * `showTarget()` 之后该回到屏幕内。
  */
 export async function windowBounds(
-  cdpPort: number,
+  cdpPort: number | string,
   targetId: string,
   timeoutMs = 5000,
 ): Promise<{ left: number; top: number; windowState: string }> {

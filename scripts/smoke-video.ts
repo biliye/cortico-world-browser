@@ -44,7 +44,7 @@ try {
   const received: {subtitles:number;danmaku:string[]} = {subtitles:0,danmaku:[]};
   video = new VideoBrowser({
     cfg:structuredClone(VIDEO_DEFAULTS),
-    acquire:async () => ({targetId,browserURL:`http://127.0.0.1:${new URL(browser!.wsEndpoint()).port}`}),
+    acquire:async () => ({targetId,browserURL:browser!.wsEndpoint()}),
     touch:() => {},log:() => null,onNavigated:() => {},onLost:() => {},
     onSubtitleTracks:(_,tracks) => {received.subtitles += tracks.length;},
     onDanmaku:entries => {received.danmaku.push(...entries.map(e=>e.content));},

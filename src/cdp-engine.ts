@@ -8,6 +8,8 @@
  * 这个类只管机械的事——发现、连接、把命令发出去、把回执拆成人能读的形状。
  * 什么时候用哪个工具、失败了怎么解释，是 World 与 bot 的事。
  */
+import { access, constants, stat } from 'node:fs/promises';
+import { isAbsolute } from 'node:path';
 import type { Logger } from 'cortico/core/types.ts';
 import { discoverFixedPort, discoverToggledBrowser, type DebugPortDiscovery } from './browser-discovery.ts';
 
@@ -67,6 +69,7 @@ export interface CdpEngineOptions {
    * 那个实例由 World 起停（`own-browser.ts`），端口是我们自己定的，不需要发现。
    */
   fixedPort?: number;
+  verifyEndpoint?: (version: VersionInfo) => Promise<void>;
 }
 
 interface VersionInfo {
@@ -79,6 +82,7 @@ const VERSION_TIMEOUT_MS = 5000;
 const COMMAND_TIMEOUT_MS = 30_000;
 
 export class CdpEngine {
+  private lifecycle = new AbortController();
   private ws: WebSocket | null = null;
   private seq = 0;
   private readonly pending = new Map<number, { resolve: (msg: CdpResponse) => void; reject: (err: Error) => void; timer: NodeJS.Timeout }>();
@@ -91,6 +95,11 @@ export class CdpEngine {
   private discovery: DebugPortDiscovery | null = null;
   private connecting: Promise<void> | null = null;
   constructor(private readonly opts: CdpEngineOptions) {}
+
+  get socketEndpoint(): string {
+    if (!this.connected) throw new EngineError('WebSocket 未连接', 500);
+    return this.ws!.url;
+  }
 
   get connected(): boolean {
     return this.ws !== null && this.ws.readyState === WebSocket.OPEN;
@@ -130,22 +139,24 @@ export class CdpEngine {
         return describe(err);
       }
     }
-    this.connecting = this.establish(log, timeoutMs);
+    if (this.lifecycle.signal.aborted) this.lifecycle = new AbortController();
+    const pending = this.connecting = this.establish(log, timeoutMs, this.lifecycle.signal);
     try {
-      await this.connecting;
+      await pending;
       return null;
     } catch (err) {
       return describe(err);
     } finally {
-      this.connecting = null;
+      if (this.connecting === pending) this.connecting = null;
     }
   }
 
-  private async establish(log: Logger | null, timeoutMs: number): Promise<void> {
+  private async establish(log: Logger | null, timeoutMs: number, signal: AbortSignal): Promise<void> {
     // 发现是确定性的：开关没开、文件不在，重试也是同样结果——所以只在「端口活着但没应答」
     // 这个真正瞬时的形状上轮询（浏览器可能正在重启）。发现失败当场报，一次工具调用不被拖住。
     if (!this.discovery) {
       const found = await this.discover();
+      signal.throwIfAborted();
       this.discovery = found;
       log?.info(
         this.opts.fixedPort ? '连她的专属实例' : '发现浏览器调试口',
@@ -155,24 +166,30 @@ export class CdpEngine {
     const deadline = Date.now() + Math.max(1000, timeoutMs);
     let lastProblem = '';
     while (Date.now() < deadline) {
+      signal.throwIfAborted();
       const discovery = this.discovery;
       // 候选一：`/json/version` 给的地址（完整的 HTTP 发现面）。专属实例走的一直是这条。
-      const version = await readVersion(discovery.port);
+      const version = await readVersion(discovery.port, signal);
+      signal.throwIfAborted();
       if (version) {
+        if (this.opts.verifyEndpoint) {
+          await this.opts.verifyEndpoint(version);
+          signal.throwIfAborted();
+        }
         this.discovery = { ...discovery, browser: version.browser };
         try {
-          await this.openSocket(version.wsUrl, remaining(deadline));
+          await this.openSocket(version.wsUrl, remaining(deadline), signal);
         } catch (err) {
-          this.discovery = null; // ws 地址可能是旧的（浏览器重启过）：作废，下次重新发现
+          if (!signal.aborted) this.discovery = null; // ws 地址可能是旧的（浏览器重启过）：作废，下次重新发现
           throw err;
         }
         return;
       }
       // 候选二：发现文件里那行 ws 路径直连。有些浏览器对新式开关只留 WebSocket 这一个口，
       // HTTP 发现端点一律不应答——上游 web-access 走的就是这一条（它从不调 /json/version）。
-      if (discovery.wsPath) {
+      if (discovery.wsPath && !this.opts.verifyEndpoint) {
         try {
-          await this.openSocket(`ws://127.0.0.1:${discovery.port}${discovery.wsPath}`, Math.min(remaining(deadline), 3000));
+          await this.openSocket(`ws://127.0.0.1:${discovery.port}${discovery.wsPath}`, Math.min(remaining(deadline), 3000), signal);
           log?.info('HTTP 发现端点不应答，改用发现文件里的 ws 路径直连', { port: discovery.port });
           return;
         } catch {
@@ -188,6 +205,7 @@ export class CdpEngine {
           : `端口 ${discovery.port} 上的浏览器没应答 /json/version`;
       await sleep(500);
     }
+    signal.throwIfAborted();
     this.discovery = null;
     throw new Error(lastProblem || '连浏览器超时');
   }
@@ -197,7 +215,7 @@ export class CdpEngine {
     return discoverToggledBrowser(this.opts.browser);
   }
 
-  private openSocket(wsUrl: string, timeoutMs: number): Promise<void> {
+  private openSocket(wsUrl: string, timeoutMs: number, signal: AbortSignal): Promise<void> {
     return new Promise<void>((resolve, reject) => {
       const ws = new WebSocket(wsUrl);
       const timer = setTimeout(() => {
@@ -209,9 +227,11 @@ export class CdpEngine {
       const onError = () => { cleanup(); try { ws.close(); } catch { /* 同上 */ } reject(new Error('连不上浏览器的 WebSocket')); };
       const cleanup = () => {
         clearTimeout(timer);
+        signal.removeEventListener('abort', onError);
         ws.removeEventListener('open', onOpen);
         ws.removeEventListener('error', onError);
       };
+      signal.addEventListener('abort', onError, { once: true });
       ws.addEventListener('open', onOpen);
       ws.addEventListener('error', onError);
     });
@@ -281,13 +301,22 @@ export class CdpEngine {
 
   // ——— 命令 ———
 
-  private send(method: string, params: Record<string, unknown> = {}, sessionId?: string, timeoutMs = COMMAND_TIMEOUT_MS): Promise<CdpResult> {
+  private send(method: string, params: Record<string, unknown> = {}, sessionId?: string, timeoutMs = COMMAND_TIMEOUT_MS, signal?: AbortSignal): Promise<CdpResult> {
+    signal?.throwIfAborted();
     const ws = this.ws;
     if (!ws || ws.readyState !== WebSocket.OPEN) {
       return Promise.reject(new EngineError('WebSocket 未连接（浏览器没连上或刚断开）', 500));
     }
     const id = ++this.seq;
+    const abort = () => {
+      const waiter = this.pending.get(id);
+      if (!waiter) return;
+      clearTimeout(waiter.timer);
+      this.pending.delete(id);
+      waiter.reject(signal!.reason);
+    };
     return new Promise<CdpResult>((resolve, reject) => {
+      signal?.addEventListener('abort', abort, { once: true });
       const timer = setTimeout(() => {
         this.pending.delete(id);
         reject(new EngineError(`CDP 命令超时: ${method}`, 500));
@@ -306,7 +335,7 @@ export class CdpEngine {
       const wire = JSON.stringify(sessionId ? { id, method, params, sessionId } : { id, method, params });
       if (process.env.CDP_DEBUG) console.error(`[cdp>>] id=${id} method=${method}`);
       ws.send(wire);
-    });
+    }).finally(() => signal?.removeEventListener('abort', abort));
   }
 
   /** 拿到一个 target 的扁平会话；顺手把端口防探测装上。 */
@@ -360,6 +389,8 @@ export class CdpEngine {
    * 她的窗口（`createWindow` 建的）与操作员自己的页面**都不在** `managed` 里，不受影响。
    */
   async stop(): Promise<void> {
+    this.lifecycle.abort();
+    this.connecting = null;
     const ws = this.ws;
     if (ws) {
       const targets = [...this.managed.keys()];
@@ -449,7 +480,7 @@ export class CdpEngine {
    * 异常当值带回来（`wrapExpression` 在页面里接住），所以 `exceptionDetails` 只剩语法错误一种——
    * 与上游 `/eval` 的回执形状一致。
    */
-  async evaluate(target: string, expression: string, timeoutMs: number): Promise<EvalResult> {
+  async evaluate(target: string, expression: string, timeoutMs: number, signal?: AbortSignal): Promise<EvalResult> {
     const sessionId = await this.session(target, timeoutMs);
     let result: CdpResult;
     try {
@@ -458,6 +489,7 @@ export class CdpEngine {
         { expression: wrapExpression(expression), returnByValue: true, awaitPromise: true },
         sessionId,
         timeoutMs,
+        signal,
       );
     } catch (err) {
       if (err instanceof EngineError) return { ok: false, error: explainEvalError(err) };
@@ -517,9 +549,21 @@ export class CdpEngine {
         expression: `(() => {
         const el = document.querySelector(${selectorJson});
         if (!el) return { error: '未找到元素: ' + ${selectorJson} };
-        el.scrollIntoView({ block: 'center' });
+        el.scrollIntoView({ block: 'center', inline: 'center', behavior: 'instant' });
+        if (el.matches(':disabled') || el.closest('[inert], [aria-disabled="true"]') ||
+            !el.checkVisibility({ opacityProperty: true, visibilityProperty: true })) {
+          return { error: '目标不可见或已禁用，请重新查看页面' };
+        }
         const rect = el.getBoundingClientRect();
-        return { x: rect.x + rect.width / 2, y: rect.y + rect.height / 2, tag: el.tagName, text: (el.textContent || '').slice(0, 100) };
+        const left = Math.max(0, rect.left), right = Math.min(innerWidth, rect.right);
+        const top = Math.max(0, rect.top), bottom = Math.min(innerHeight, rect.bottom);
+        if (right <= left || bottom <= top) return { error: '目标没有可见区域，请重新查看页面' };
+        const x = (left + right) / 2, y = (top + bottom) / 2;
+        const hit = document.elementFromPoint(x, y);
+        if (!hit || !el.contains(hit) || hit.closest(':disabled, [aria-disabled="true"]')) {
+          return { error: '点击位置被遮挡或不可用，请重新查看页面' };
+        }
+        return { x, y, tag: el.tagName, text: (el.textContent || '').slice(0, 100) };
       })()`,
         returnByValue: true,
         awaitPromise: true,
@@ -550,8 +594,39 @@ export class CdpEngine {
     if (typeof nodeId !== 'number' || nodeId === 0) {
       throw new EngineError(`未找到元素: ${selector}`, 400);
     }
-    await this.send('DOM.setFileInputFiles', { nodeId, files: [...files] }, sessionId, timeoutMs);
-    return files.length;
+    for (const file of files) {
+      try {
+        if (!isAbsolute(file) || !(await stat(file)).isFile()) throw new Error('invalid file');
+        await access(file, constants.R_OK);
+      } catch {
+        throw new EngineError('请提供存在且可读的普通文件的绝对路径，未挂载任何文件', 400);
+      }
+    }
+    // 前后均检查同一个 DOM 对象，避免重新查选择器时读到替换后的控件。
+    const resolved = await this.send('DOM.resolveNode', { nodeId }, sessionId, timeoutMs);
+    const objectId = (resolved.object as { objectId?: string } | undefined)?.objectId;
+    if (!objectId) throw new EngineError('无法核验上传控件', 400);
+    const inspect = async () => {
+      const reply = await this.send('Runtime.callFunctionOn', {
+        objectId, returnByValue: true,
+        functionDeclaration: `function () {
+          if (!this.isConnected || !(this instanceof HTMLInputElement) || this.type !== 'file') return null;
+          return {disabled: this.matches(':disabled'), multiple: this.multiple, count: this.files.length};
+        }`,
+      }, sessionId, timeoutMs);
+      return reply.result?.value as { disabled: boolean; multiple: boolean; count: number } | null;
+    };
+    try {
+      const field = await inspect();
+      if (!field || field.disabled) throw new EngineError('目标不是可用的文件上传控件', 400);
+      if (files.length > 1 && !field.multiple) throw new EngineError('此控件只允许上传一个文件，未挂载任何文件', 400);
+      await this.send('DOM.setFileInputFiles', { nodeId, files: [...files] }, sessionId, timeoutMs);
+      const actual = await inspect().catch(() => null);
+      if (actual?.count !== files.length) throw new EngineError('无法确认全部文件已挂载，请检查页面', 500);
+      return actual.count;
+    } finally {
+      await this.send('Runtime.releaseObject', { objectId }, sessionId, timeoutMs).catch(() => {});
+    }
   }
 
   async scroll(target: string, opts: { y?: number; direction?: string }, timeoutMs: number): Promise<string> {
@@ -579,11 +654,19 @@ export class CdpEngine {
   }
 
   /** 导航失败也可能以成功的协议响应返回，先检查 errorText。 */
-  async navigate(target: string, url: string, timeoutMs: number): Promise<void> {
+  async navigate(target: string, url: string, timeoutMs: number, signal?: AbortSignal): Promise<void> {
+    signal?.throwIfAborted();
     const sessionId = await this.session(target, timeoutMs);
-    const result = await this.send('Page.navigate', { url }, sessionId, timeoutMs);
-    if (typeof result.errorText === 'string' && result.errorText) throw new EngineError(result.errorText, 400);
-    await this.waitForLoad(sessionId, timeoutMs);
+    signal?.throwIfAborted();
+    const stopLoading = () => { void this.send('Page.stopLoading', {}, sessionId, 1000).catch(() => {}); };
+    signal?.addEventListener('abort', stopLoading, { once: true });
+    try {
+      const result = await this.send('Page.navigate', { url }, sessionId, timeoutMs, signal);
+      if (typeof result.errorText === 'string' && result.errorText) throw new EngineError(result.errorText, 400);
+      await this.waitForLoad(sessionId, timeoutMs, signal);
+    } finally {
+      signal?.removeEventListener('abort', stopLoading);
+    }
   }
 
   async back(target: string, timeoutMs: number): Promise<void> {
@@ -617,6 +700,7 @@ export class CdpEngine {
   // ——— 内部 ———
 
   private async ensureConnected(timeoutMs: number): Promise<void> {
+    if (this.lifecycle.signal.aborted) throw new EngineError('浏览器已停止', 500);
     if (this.connected) return;
     const problem = await this.connect(null, Math.min(timeoutMs, 8000));
     if (problem) throw new EngineError(problem, 0);
@@ -628,17 +712,20 @@ export class CdpEngine {
    * 为什么不用 `Page.loadEventFired`：上游就是轮询的——事件版会被 SPA 的软导航、错误页的重定向
    * 这些形状坑到，轮询口径虽笨但见到的就是页面自己说的状态。预算用完**不算失败**。
    */
-  private async waitForLoad(sessionId: string, timeoutMs: number): Promise<void> {
-    await this.send('Page.enable', {}, sessionId, 5000).catch(() => {});
+  private async waitForLoad(sessionId: string, timeoutMs: number, signal?: AbortSignal): Promise<void> {
+    signal?.throwIfAborted();
+    await this.send('Page.enable', {}, sessionId, 5000, signal).catch(() => {});
     const budget = Math.min(15_000, Math.max(3000, timeoutMs));
     const deadline = Date.now() + budget;
     while (Date.now() < deadline) {
+      signal?.throwIfAborted();
       try {
         const result = await this.send(
           'Runtime.evaluate',
           { expression: 'JSON.stringify({ ready: document.readyState, url: location.href })', returnByValue: true },
           sessionId,
           Math.min(10_000, COMMAND_TIMEOUT_MS),
+          signal,
         );
         const raw = result.result?.value;
         const state = typeof raw === 'string' ? (JSON.parse(raw) as { ready?: unknown; url?: unknown }) : null;
@@ -646,6 +733,7 @@ export class CdpEngine {
       } catch {
         // 这一次没问到就算了：页面可能正卡着，下一轮再试
       }
+      signal?.throwIfAborted();
       if (!this.connected) throw new EngineError('WebSocket 未连接', 500);
       await sleep(500);
     }
@@ -696,9 +784,11 @@ function explainEvalError(err: EngineError): string {
 }
 
 /** 从浏览器自己的 HTTP 口读 `/json/version`。 */
-async function readVersion(port: number): Promise<VersionInfo | null> {
+async function readVersion(port: number, signal: AbortSignal): Promise<VersionInfo | null> {
   try {
-    const res = await fetch(`http://127.0.0.1:${port}/json/version`, { signal: AbortSignal.timeout(VERSION_TIMEOUT_MS) });
+    const res = await fetch(`http://127.0.0.1:${port}/json/version`, {
+      redirect: 'error', signal: AbortSignal.any([signal, AbortSignal.timeout(VERSION_TIMEOUT_MS)]),
+    });
     if (!res.ok) return null;
     const body = (await res.json()) as { webSocketDebuggerUrl?: unknown; Browser?: unknown };
     const wsUrl = typeof body.webSocketDebuggerUrl === 'string' ? body.webSocketDebuggerUrl : '';

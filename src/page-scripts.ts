@@ -41,15 +41,18 @@ const READ_SOURCE = `(selector, maxChars) => {
       if (tag === 'script' || tag === 'style' || tag === 'noscript' || tag === 'template' || tag === 'svg') return;
       const isBlock = blocks.indexOf(' ' + tag + ' ') >= 0;
       if (isBlock) separator = '\\n';
-      if (el.shadowRoot) visit(el.shadowRoot, depth + 1);
       if (tag === 'a' && el.href) {
         const label = String(el.innerText || el.textContent || '').replace(/\\s+/g, ' ').trim().slice(0, 120);
         if (label && !seen.has(el.href) && links.length < 21) { seen.add(el.href); links.push({ text: label, url: el.href }); }
       }
-      if (tag === 'iframe' || tag === 'frame') {
+      if (el.shadowRoot) {
+        visit(el.shadowRoot, depth + 1);
+      } else if (tag === 'iframe' || tag === 'frame') {
         try { const doc = el.contentDocument; if (doc?.body) visit(doc.body, depth + 1); } catch (err) {}
       } else {
-        for (const child of el.childNodes) {
+        // flatten 会在没有分配时展开备用内容，宿主的其他子节点不再重复遍历。
+        const children = tag === 'slot' && el.getRootNode().host ? el.assignedNodes({ flatten: true }) : el.childNodes;
+        for (const child of children) {
           if (truncated) break;
           visit(child, depth + 1);
         }
@@ -76,36 +79,58 @@ export function readExpression(selector: string | null, maxChars: number): strin
  * 走原型上的原生 value setter：直接 `el.value = x` 在受控组件（React / Vue）里会被框架的值跟踪
  * 判成「没变」而忽略，原生 setter 走的是同一个入口但绕过了框架的劫持。
  */
-const TYPE_SOURCE = `(selector, value, submit) => {
+const TYPE_SOURCE = `async (selector, value, submit) => {
   const el = document.querySelector(selector);
   if (!el) return { ok: false, error: '这个选择器在页面上找不到: ' + selector };
   const tag = el.tagName.toLowerCase();
   if (el.matches(':disabled') || el.readOnly) return { ok: false, error: '字段已禁用或只读' };
   let applied = '';
+  let matches;
+  const form = el.form || el.closest('form');
+  const rejected = { ok: false, error: '字段未接受输入或页面改写了字段，未请求提交' };
   if (tag === 'select') {
     const match = Array.prototype.slice.call(el.options).find((o) => o.value === value || o.text.trim() === value);
     if (!match) return { ok: false, error: '这个 select 里没有这个选项' };
-    el.value = match.value;
+    if (match.matches(':disabled')) return { ok: false, error: '选项已禁用' };
+    const expected = match.value;
+    el.selectedIndex = match.index;
+    matches = () => el.selectedOptions.length === 1 && el.selectedOptions[0] === match &&
+      !match.matches(':disabled') && el.value === expected;
     applied = 'select';
   } else if (tag === 'input' || tag === 'textarea') {
     if (tag === 'input' && /^(button|checkbox|file|hidden|image|radio|reset|submit)$/.test(el.type)) return { ok: false, error: '该输入类型不支持填值' };
     const proto = tag === 'textarea' ? HTMLTextAreaElement.prototype : HTMLInputElement.prototype;
     const desc = Object.getOwnPropertyDescriptor(proto, 'value');
+    const kind = el.type;
+    const expected = tag === 'textarea' ? value.replace(/\\r\\n?/g, '\\n') : value;
+    const acceptsValue = field => field.type === kind && (field.value === expected ||
+      (kind === 'color' && /^#[a-f0-9]{6}$/i.test(value) && field.value === value.toLowerCase()) ||
+      (kind === 'range' && /^-?(?:\\d+|\\d*\\.\\d+)(?:e[+-]?\\d+)?$/i.test(value) && field.valueAsNumber === Number(value)));
+    matches = () => acceptsValue(el);
+    // 先在副本上检查浏览器会不会清空或截断输入，保留原值。
+    const probe = el.cloneNode(false);
+    probe.value = value;
+    if (!acceptsValue(probe)) return rejected;
     el.focus();
     if (desc && desc.set) desc.set.call(el, value); else el.value = value;
     applied = 'value';
   } else if (el.isContentEditable) {
     el.focus();
     el.textContent = value;
+    matches = () => el.isContentEditable && el.textContent === value;
     applied = 'contenteditable';
   } else {
     return { ok: false, error: '目标不是可编辑字段' };
   }
+  const accepted = () => el.isConnected && !el.matches(':disabled') && !el.readOnly &&
+    (el.form || el.closest('form')) === form && matches();
+  if (!accepted()) return rejected;
   el.dispatchEvent(new Event('input', { bubbles: true }));
   el.dispatchEvent(new Event('change', { bubbles: true }));
+  await Promise.resolve();
+  if (!accepted()) return rejected;
   const out = { ok: true, applied };
   if (submit) {
-    const form = el.form || (el.closest ? el.closest('form') : null);
     if (form && form.requestSubmit) { form.requestSubmit(); out.submitted = 'form'; }
     else {
       for (const type of ['keydown', 'keypress', 'keyup']) {

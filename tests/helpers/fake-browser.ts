@@ -44,6 +44,8 @@ export interface FakeBrowserControls {
   /** `/json/version` 一律 404（新式开关只留 WebSocket 口的浏览器形状）。 */
   versionEndpointDead: boolean;
   versionBrowser: string;
+  profile: string;
+  methods: string[];
   // ——— 记录 ———
   /** 非窗口的建页请求收到的 URL（我们只该发 `about:blank`：建页与导航是两步）。 */
   createBodies: string[];
@@ -92,6 +94,8 @@ export async function fakeBrowser(): Promise<FakeBrowser> {
     createWindowFails: false,
     wsDead: false,
     versionEndpointDead: false,
+    profile: '',
+    methods: [],
     versionBrowser: 'Chrome/138.0.0.0',
     createBodies: [],
     windowCreateAttempts: 0,
@@ -113,7 +117,12 @@ export async function fakeBrowser(): Promise<FakeBrowser> {
   const dispatch = async (msg: CdpMessage): Promise<{ result?: unknown; error?: { code: number; message: string } }> => {
     const method = msg.method ?? '';
     const params = msg.params ?? {};
+    controls.methods.push(method);
     switch (method) {
+      case 'Browser.getBrowserCommandLine':
+        return { result: { arguments: controls.profile ? ['--user-data-dir=' + controls.profile] : [] } };
+      case 'Page.stopLoading':
+        return { result: {} };
       // ——— 浏览器级 ———
       case 'Target.getTargets':
         return { result: { targetInfos: controls.pages.map((page) => ({ ...page, type: 'page' })) } };
@@ -197,6 +206,12 @@ export async function fakeBrowser(): Promise<FakeBrowser> {
         if (selector.includes('没有这个')) return { result: { nodeId: 0 } };
         return { result: { nodeId: 2 } };
       }
+      case 'DOM.resolveNode':
+        return { result: { object: { objectId: 'file' } } };
+      case 'Runtime.callFunctionOn':
+        return { result: { result: { value: { disabled: false, multiple: true, count: controls.uploads.at(-1)?.count ?? 0 } } } };
+      case 'Runtime.releaseObject':
+        return { result: {} };
       case 'DOM.setFileInputFiles': {
         if (params.nodeId !== 2) return { error: { code: -32000, message: 'Invalid nodeId' } };
         const files = Array.isArray(params.files) ? params.files : [];

@@ -9,7 +9,7 @@ import type { AddressInfo } from 'node:net';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import type { ToolCallContext, ToolOutcome } from 'cortico/core/types.ts';
 import { dryMountWorld, fakeWorldContext } from 'cortico/extensions/dry-mount.ts';
-import { EngineError, classifyEngineError } from '../src/cdp-engine.ts';
+import { CdpEngine, EngineError, classifyEngineError } from '../src/cdp-engine.ts';
 import type { BrowserConfigSection } from '../src/config.ts';
 import { BROWSER } from '../src/definition.ts';
 import { OwnBrowser, chromeProfileDir, ownBrowserArgs, pickProfileHolders } from '../src/own-browser.ts';
@@ -25,6 +25,7 @@ let fakes: FakeBrowser[] = [];
 /** 造一个假浏览器并登记进 afterEach 的清理名单。 */
 async function makeFake(): Promise<FakeBrowser> {
   const fake = await fakeBrowser();
+  fake.controls.profile = chromeProfileDir(join(scratchDir, 'home'));
   fakes.push(fake);
   return fake;
 }
@@ -102,10 +103,10 @@ function bareWorld(patch: Partial<BrowserConfigSection> = {}): BrowserWorld {
   return world;
 }
 
-async function call(world: BrowserWorld, name: string, args: Record<string, unknown> = {}): Promise<ToolOutcome> {
+async function call(world: BrowserWorld, name: string, args: Record<string, unknown> = {}, signal?: AbortSignal): Promise<ToolOutcome> {
   const tool = world.tools().find((item) => item.name === name);
   if (!tool) throw new Error(`没有 ${name} 这个工具`);
-  const out = await tool.handler(args, {} as ToolCallContext);
+  const out = await tool.handler(args, {signal} as ToolCallContext);
   return typeof out === 'string' ? { text: out } : out;
 }
 
@@ -382,6 +383,59 @@ describe('Browser World', () => {
       expect(fake.controls.closed).toEqual(['T1']);
     }, 4000);
 
+    it('断线立即离线，停机后迟到的重连不能恢复连接或状态灯', async () => {
+      const fake = await makeFake();
+      const world = await borrowedWorld(fake);
+      const host = new FakeHost();
+      await world.start(host);
+      fake.controls.disconnectOnNavigate = true;
+      await call(world, 'browser_open', {url:'example.test'});
+      const online = () => world.webUi().lamps?.[0].state;
+      expect(online()).toBe('offline');
+      fake.controls.disconnectOnNavigate = false;
+      const pending = call(world, 'browser_tabs');
+      await world.stop();
+      expect((await pending).failed).toBe(true);
+      expect(online()).toBe('offline');
+      expect((await call(world, 'browser_tabs')).failed).toBe(true);
+      await world.start(host);
+      expect(online()).toBe('online');
+    });
+
+    it('启动途中停止，不投递过期的 ready 或 down', async () => {
+      const world = ownWorld(await makeFake());
+      const host = new FakeHost();
+      const starting = world.start(host);
+      await world.stop();
+      await starting;
+      expect(host.events).toHaveLength(0);
+      expect(world.webUi().lamps?.[0].state).toBe('offline');
+    });
+
+    it('引擎停止后未完成的 connect 不能挂上 socket', async () => {
+      const fake = await makeFake();
+      const engine = new CdpEngine({browser:'chrome', fixedPort:fake.port});
+      const pending = engine.connect(null, 2500);
+      await engine.stop();
+      expect(await pending).toBeTruthy();
+      expect(engine.connected).toBe(false);
+    });
+
+    it('绑定失效视频页后，打开和搜索均请求新页面', async () => {
+      const world = await borrowedWorld(await makeFake());
+      await world.start(new FakeHost());
+      const requests: Array<string | undefined> = [];
+      const internals = world as unknown as { acquireVideoPage(id?: string): Promise<never> };
+      vi.spyOn(internals, 'acquireVideoPage').mockImplementation(async id => {
+        requests.push(id);
+        throw new Error('测试中不打开视频页');
+      });
+      await call(world, 'browser_video_attach', {target:'gone'});
+      await call(world, 'browser_video_open', {target:'BV1234567890'});
+      await call(world, 'browser_video_search', {keyword:'test', query:'test'});
+      expect(requests).toEqual(['gone', undefined, undefined]);
+    });
+
     it('回执限制默认链接数，可关闭或展开链接，JS 可指定长度', async () => {
       const fake = await makeFake();
       const world = await borrowedWorld(fake);
@@ -524,16 +578,23 @@ describe('Browser World', () => {
       const world = await borrowedWorld(fake);
       await world.start(new FakeHost());
 
+      const files = ['a.png', 'b.png'].map(name => join(scratchDir, name));
+      for (const file of files) writeFileSync(file, 'test');
       const out = await call(world, 'browser_upload', {
         target: 'X1',
         selector: 'input[type=file]',
-        files: ['C:\\work\\a.png', 'C:\\work\\b.png'],
+        files,
       });
       expect(out.text).toContain('2 个文件');
       expect(fake.controls.uploads.at(-1)?.count).toBe(2);
       expect(out.text).not.toContain('a.png');
       const missing = await call(world, 'browser_upload', {target:'X1', selector:'#没有这个', files:['x']});
       expect(missing.failed).toBe(true);
+      for (const bad of ['', 42, scratchDir, join(scratchDir, 'missing.png')]) {
+        const refused = await call(world, 'browser_upload', {target:'X1',selector:'#file',files:[files[0],bad]});
+        expect(refused.failed).toBe(true);
+        expect(refused.text).not.toContain(scratchDir);
+      }
       expect(fake.controls.uploads).toHaveLength(1);
     });
 
@@ -761,6 +822,7 @@ describe('她自己的浏览器实例', () => {
     expect(args).toContain(`--user-data-dir=${chromeProfileDir('H')}`);
     expect(args).toContain('--remote-debugging-port=9223');
     expect(args).toContain('--remote-allow-origins=*');
+    expect(args).toContain('--enable-automation');
     // 她的窗口起在屏幕外：这是"默认不打扰他"的那一条。
     expect(args).toContain('--window-position=-32000,-32000');
     expect(args).toContain('--autoplay-policy=no-user-gesture-required');
@@ -792,6 +854,38 @@ describe('她自己的浏览器实例', () => {
       { pid: 18, commandLine: 'chrome --user-data-dir="' + profile + '" --other' },
     );
     expect(pickProfileHolders(rows, profile).map(row => row.pid)).toEqual([11, 14, 17, 18]);
+  });
+
+  it.each(['edge', 'different-profile', 'unknown-profile'])('专属模式拒绝端口冲突 %s，不能查询或移动窗口', async kind => {
+    const fake = await makeFake();
+    const world = ownWorld(fake);
+    if (kind === 'edge') fake.controls.versionBrowser = 'Edg/130';
+    else fake.controls.profile = kind === 'different-profile' ? fake.controls.profile + ' Backup' : '';
+    await world.start(new FakeHost());
+    expect(world.webUi().lamps?.[0].state).toBe('error');
+    expect((await call(world, 'browser_tabs')).text).toContain('冲突');
+    expect((await call(world, 'browser_open', {url:'example.test'})).failed).toBe(true);
+    expect(fake.controls.methods.filter(m => m !== 'Browser.getBrowserCommandLine')).toEqual([]);
+  });
+
+  it('重连时重新核验专属 profile，包括补拉机会已用完的情况', async () => {
+    const fake = await makeFake();
+    const world = ownWorld(fake);
+    await world.start(new FakeHost());
+    fake.controls.disconnectOnNavigate = true;
+    await call(world, 'browser_open', {url:'example.test'});
+    fake.controls.profile += '-other';
+    fake.controls.methods.length = 0;
+    for (let i = 0; i < 2; i++) expect((await call(world, 'browser_tabs')).failed).toBe(true);
+    expect(fake.controls.methods).toEqual(['Browser.getBrowserCommandLine', 'Browser.getBrowserCommandLine']);
+  });
+
+  it('端口被占用却没有可核验的调试信息时不启动进程', async () => {
+    const fake = await makeFake();
+    fake.controls.versionEndpointDead = true;
+    const own = new OwnBrowser({exePath:'', home:scratchDir, cdpPort:fake.port});
+    expect(await own.ensure(new FakeHost().log, 2000)).toContain('端口冲突');
+    expect(own.owned).toBe(false);
   });
 
   it('实例已经在跑时：复用它（不 spawn）', async () => {
@@ -990,6 +1084,55 @@ describe('搜索', () => {
       },
     ],
   };
+
+  it('建页后取消，不导航、不切换，回收本次页面', async () => {
+    const fake = await makeFake();
+    const world = await borrowedWorld(fake, {search: {...BROWSER.defaults().search, fallbackEnabled:true}});
+    await world.start(new FakeHost());
+    const ctrl = new AbortController();
+    const internal = world as unknown as {newPage(): Promise<{targetId:string; note:string}>};
+    const create = internal.newPage.bind(world);
+    vi.spyOn(internal, 'newPage').mockImplementation(async () => {
+      const page = await create();
+      ctrl.abort();
+      return page;
+    });
+    const out = await call(world, 'browser_search', {query:'private'}, ctrl.signal);
+    expect(out.text).toContain('取消');
+    expect(fake.controls.navBodies).toEqual([]);
+    expect(fake.controls.closed).toEqual(['T1']);
+  });
+
+  it('导航中取消，停止加载并关页，后续不求值', async () => {
+    const fake = await makeFake();
+    const world = await borrowedWorld(fake);
+    await world.start(new FakeHost());
+    fake.controls.navDelayMs = 500;
+    const ctrl = new AbortController();
+    const pending = call(world, 'browser_search', {query:'test'}, ctrl.signal);
+    await vi.waitFor(() => expect(fake.controls.navBodies).toHaveLength(1));
+    ctrl.abort();
+    expect((await pending).text).toContain('取消');
+    expect(fake.controls.methods).toContain('Page.stopLoading');
+    expect(fake.controls.evalBodies).toHaveLength(0);
+    expect(fake.controls.closed).toEqual(['T1']);
+  });
+
+  it('结果抽取和正文均失败时保留原因和 target，仅自动模式尝试后续引擎', async () => {
+    const fake = await makeFake();
+    const search = {...BROWSER.defaults().search, fallbackEnabled:true, order:'bing,sogou'};
+    const world = await borrowedWorld(fake, {search});
+    await world.start(new FakeHost());
+    fake.controls.evalExceptionText = 'Execution context was destroyed';
+    const explicit = await call(world, 'browser_search', {query:'x',engine:'bing'});
+    expect(explicit.failed).toBe(true);
+    expect(explicit.text).toContain('Execution context was destroyed');
+    expect(explicit.text).toContain('target: T1');
+    expect(fake.controls.navBodies).toHaveLength(1);
+    const auto = await call(world, 'browser_search', {query:'x'});
+    expect(auto.failed).toBe(true);
+    expect(fake.controls.navBodies[2]).toContain('sogou.com');
+  });
 
   it('browser_search：一次调用给出候选地址，并说清下一步怎么用', async () => {
     const fake = await makeFake();

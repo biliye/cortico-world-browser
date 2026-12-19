@@ -356,10 +356,11 @@ export class BrowserWorld implements World {
    * 没配时为 null，一切照旧（借操作员的浏览器）。
    */
   private readonly own: OwnBrowser | null;
+  private generation = 0;
   private host: WorldHost | null = null;
   private idleTimer: NodeJS.Timeout | null = null;
   private readonly retiring = new Set<string>();
-  private state: 'idle' | 'starting' | 'ready' | 'failed' = 'idle';
+  private state: 'idle' | 'starting' | 'ready' | 'failed' | 'stopped' = 'idle';
   private lastError = '';
   /** 连上的浏览器名（`/json/version` 报的，例如 `Chrome/138…`），没有时为配置里的那个。 */
   private browserLabel = '';
@@ -390,7 +391,7 @@ export class BrowserWorld implements World {
     // 专属实例那一路：端口是我们自己定的，引擎直连，不走发现。
     this.engine = new CdpEngine({
       browser: cfg.browser.trim(),
-      ...(this.own ? { fixedPort: cfg.ownBrowserPort } : {}),
+      ...(this.own ? { fixedPort: cfg.ownBrowserPort, verifyEndpoint: this.own.verify.bind(this.own) } : {}),
     });
     this.video = new BilibiliSession({
       cfg: cfg.video, timezone: opts.timezone,
@@ -471,6 +472,7 @@ export class BrowserWorld implements World {
   }
 
   async start(host: WorldHost): Promise<void> {
+    const generation = ++this.generation;
     this.searchService.start();
     this.host = host;
     this.idleTimer ??= setInterval(() => this.sweepIdle(true), 60_000);
@@ -478,11 +480,13 @@ export class BrowserWorld implements World {
     this.state = 'starting';
     this.lastError = '';
     if (this.opts.cfg.video.enabled) await this.video.start(host);
+    if (generation !== this.generation) return;
     const log = host.log.child(this.id);
     try {
       // 配了专属实例：先保证它在跑。它由本 World 起停，起不来在这里说清配哪里错了。
       if (this.own) {
         const ownProblem = await this.own.ensure(log, this.opts.cfg.readyTimeoutMs);
+        if (generation !== this.generation) return;
         if (ownProblem) {
           this.state = 'failed';
           this.lastError = ownProblem;
@@ -496,6 +500,7 @@ export class BrowserWorld implements World {
       }
 
       const problem = await this.engine.connect(log, this.opts.cfg.readyTimeoutMs);
+      if (generation !== this.generation) return;
       if (problem) {
         this.state = 'failed';
         this.lastError = problem;
@@ -513,6 +518,7 @@ export class BrowserWorld implements World {
         );
       }
     } catch (err) {
+      if (generation !== this.generation) return;
       this.state = 'failed';
       this.lastError = describe(err);
       log.error('启动 Browser World 时出错', err);
@@ -521,13 +527,14 @@ export class BrowserWorld implements World {
   }
 
   async stop(): Promise<void> {
+    this.generation++;
+    this.state = 'stopped';
     this.searchService.stop();
     if (this.idleTimer) clearInterval(this.idleTimer);
     this.idleTimer = null;
     await this.video.stop();
     await this.engine.stop(); // 顺手关掉引擎建出来的那批页面；操作员与她的窗口不受影响
     this.own?.stop(); // 同理：复用的那个实例不动它
-    this.state = 'idle';
     this.host = null;
     this.mine.clear();
     this.seen.clear();
@@ -571,6 +578,7 @@ export class BrowserWorld implements World {
     const port = this.engine.browserPort > 0 ? ` · 调试口 127.0.0.1:${this.engine.browserPort}` : '';
     switch (this.state) {
       case 'ready':
+        if (!this.engine.connected) return { label: '浏览器', state: 'offline', hint: '连接已断开，下次调用时重连' };
         return { label: '浏览器', state: 'online', hint: `${this.browserLabel || displayBrowser(this.opts.cfg.browser)}${port}` };
       case 'starting':
         return { label: '浏览器', state: 'loading', hint: '等它连上浏览器' };
@@ -621,7 +629,7 @@ export class BrowserWorld implements World {
   private async show(targetId: string): Promise<{ visibility: string; raise: RaiseResult } | { error: string } | null> {
     if (!this.own) return null;
     try {
-      return await showTarget(this.opts.cfg.ownBrowserPort, targetId, Math.min(5000, this.timeout()));
+      return await showTarget(this.engine.socketEndpoint, targetId, Math.min(5000, this.timeout()));
     } catch (err) {
       return { error: describe(err) };
     }
@@ -638,7 +646,7 @@ export class BrowserWorld implements World {
     const timeoutMs = this.timeout();
     if (this.own) {
       try {
-        const { targetId } = await createWindow(this.opts.cfg.ownBrowserPort, 'about:blank', Math.min(timeoutMs, 5000));
+        const { targetId } = await createWindow(this.engine.socketEndpoint, 'about:blank', Math.min(timeoutMs, 5000));
         return { targetId, note: '' };
       } catch (err) {
         const targetId = await this.engine.openBlank(timeoutMs);
@@ -657,16 +665,17 @@ export class BrowserWorld implements World {
     if (problem) throw new Error(problem);
     const port = this.engine.browserPort;
     if (!port || (this.own && port !== this.opts.cfg.ownBrowserPort)) throw new Error('没有可核验的浏览器调试端口');
+    const endpoint = this.engine.socketEndpoint;
     let targetId = requested;
     if (targetId) {
       const page = (await this.engine.targets(this.timeout())).find(p => p.targetId === targetId);
       if (!page || !isBilibili(page.url)) throw new Error('指定 target 不存在或不是 B 站页面');
     } else {
-      const created = await createWindow(port, 'about:blank', this.timeout());
+      const created = await createWindow(endpoint, 'about:blank', this.timeout());
       targetId = created.targetId;
       this.mine.set(targetId, Date.now());
     }
-    return {targetId, browserURL: 'http://127.0.0.1:' + port};
+    return {targetId, browserURL: endpoint};
   }
 
   private touch(targetId: string): void {
@@ -709,6 +718,8 @@ export class BrowserWorld implements World {
    * 的口径一致），免得浏览器起不来时每次调用都去 spawn 一遍。
    */
   private async ensureReady(): Promise<string | null> {
+    if (this.state === 'stopped') return '浏览器已停止';
+    const generation = this.generation;
     this.sweepIdle();
     if (this.state === 'ready' && this.engine.connected) return null;
     const settle = (): string | null => {
@@ -724,6 +735,7 @@ export class BrowserWorld implements World {
       if (this.own && log) {
         // 这是在一次工具调用里等，别把调用本身拖到超时。
         const problem = await this.own.ensure(log, Math.min(4000, this.opts.cfg.readyTimeoutMs));
+        if (generation !== this.generation) return '浏览器已停止';
         if (problem) {
           this.state = 'failed';
           this.lastError = problem;
@@ -732,6 +744,7 @@ export class BrowserWorld implements World {
       }
     }
     const problem = await this.engine.connect(log ?? null, Math.min(this.timeout(), 8000));
+    if (generation !== this.generation) return '浏览器已停止';
     if (!problem) return settle();
     this.state = 'failed';
     this.lastError = problem;
@@ -833,6 +846,7 @@ export class BrowserWorld implements World {
     const notReady = await this.ensureReady();
     if (notReady) return fail(notReady);
 
+    ctx.signal?.throwIfAborted();
     // 与 browser_open 同一套：先建空白页拿到 id（“认下来”），失败也不会留孤儿页面。
     let targetId: string;
     let openNote = '';
@@ -846,22 +860,39 @@ export class BrowserWorld implements World {
     this.mine.set(targetId, Date.now());
 
     try {
-      await this.engine.navigate(targetId, searchUrl(engine, query), this.navTimeout());
+      ctx.signal?.throwIfAborted();
+      await this.engine.navigate(targetId, searchUrl(engine, query), this.navTimeout(), ctx.signal);
+      ctx.signal?.throwIfAborted();
+      return await this.extractSearch(targetId, engine, query, count, openNote, ctx);
     } catch (err) {
       return fail(
         `${this.explain(err, '打开搜索结果页', 'nav')}\n` +
           `target: ${targetId} 可重读或关闭。`,
       );
+    } finally {
+      if (ctx.signal?.aborted) {
+        try {
+          await this.engine.close(targetId, 3000);
+          this.mine.delete(targetId);
+          this.seen.delete(targetId);
+        } catch {
+          // 保留归属，供闲置回收重试。
+        }
+      }
     }
+  }
 
+  private async extractSearch(targetId: string, engine: SearchEngineId, query: string, count: number, openNote: string, ctx: ToolCallContext): Promise<ToolOutcome> {
+    let extractionError = '抽取结果格式无效';
     let harvested: unknown = null;
     try {
-      const result = await this.engine.evaluate(targetId, searchExpression(engine, count), this.timeout());
-      harvested = result.ok ? result.value : null;
-    } catch {
-      // 抽取这一发没回话不算失败：下面会退回正文摘录。
-      harvested = null;
+      const result = await this.engine.evaluate(targetId, searchExpression(engine, count), this.timeout(), ctx.signal);
+      if (result.ok) harvested = result.value;
+      else extractionError = result.error;
+    } catch (err) {
+      extractionError = describe(err);
     }
+    ctx.signal?.throwIfAborted();
     const harvest = normalizeHarvest(harvested, engine);
 
     if (harvest && harvest.hits.length > 0) {
@@ -876,6 +907,9 @@ export class BrowserWorld implements World {
     const empty = harvest ?? { anchors: 0, hits: [], title: '', url: searchUrl(engine, query) };
     // 多读一字，以便渲染时标记省略。
     const page = await this.dump(targetId, null, SEARCH_FALLBACK_MAX + 1, ctx);
+    if (!harvest && !page.ok) {
+      return fail(`搜索结果抽取失败：${truncate(extractionError, 400)}\n${truncate(page.text, 400)}\ntarget: ${targetId} 可重读或关闭。`);
+    }
     return {
       text: [
         renderSearch(engine, query, empty, { target: targetId, fallbackText: page.ok ? page.page.text : '' }),
@@ -1005,6 +1039,7 @@ export class BrowserWorld implements World {
     const files = Array.isArray(args.files) ? args.files.filter((item): item is string => typeof item === 'string' && item.trim() !== '') : [];
     if (!target) return fail('target 是空的：给 browser_open 或 browser_tabs 回的那个 target。');
     if (!selector) return fail('selector 是空的：给 file input 的 CSS 选择器。');
+    if (Array.isArray(args.files) && files.length !== args.files.length) return fail('files 包含无效路径，未挂载任何文件。');
     if (files.length === 0) return fail('files 是空的：给要上传的文件的绝对路径。');
     const notReady = await this.ensureReady();
     if (notReady) return fail(notReady);
@@ -1144,6 +1179,8 @@ export class BrowserWorld implements World {
     if (!operator && !this.opts.cfg.bringToFront) {
       return fail('worlds.browser.bringToFront 关着：操作员不想被打断，页面留在屏幕外。');
     }
+    const notReady = await this.ensureReady();
+    if (notReady) return fail(notReady);
     const result = await this.show(target);
     if (result === null) return fail('没能把它搬到他眼前。');
     if ('error' in result) {
@@ -1194,7 +1231,7 @@ export class BrowserWorld implements World {
   ): Promise<{ ok: true; page: PageDump } | { ok: false; text: string }> {
     let result: EvalResult;
     try {
-      result = await this.engine.evaluate(target, readExpression(selector, maxChars), timeoutMs);
+      result = await this.engine.evaluate(target, readExpression(selector, maxChars), timeoutMs, ctx.signal);
     } catch (err) {
       return { ok: false, text: this.explain(err, 'read') };
     }

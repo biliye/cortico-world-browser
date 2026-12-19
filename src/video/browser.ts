@@ -108,6 +108,7 @@ export class VideoBrowser {
 
   async stop(): Promise<void> {
     this.revision++;
+    this.starting = null;
     const b = this.browser;
     this.browser = null; this.page = null; this.cdp = null; this.targetId = null;
     this.pendingBodies.clear();
@@ -124,14 +125,25 @@ export class VideoBrowser {
 
   async ensure(): Promise<Page> {
     if (this.page && !this.page.isClosed() && this.browser?.connected) return this.page;
-    this.starting ??= this.open().finally(() => { this.starting = null; });
+    if (!this.starting) {
+      const revision = this.revision;
+      const pending = this.open().catch(async error => {
+        if (this.revision === revision) await this.stop();
+        throw error;
+      }).finally(() => {
+        if (this.starting === pending) this.starting = null;
+      });
+      this.starting = pending;
+    }
     return this.starting;
   }
 
   private async open(): Promise<Page> {
     const revision = this.revision;
     const lease = await this.opts.acquire(this.requested);
-    const browser = await puppeteer.connect({browserURL: lease.browserURL, defaultViewport: null});
+    if (revision !== this.revision) throw new BrowserRefusal('视频会话已经结束');
+    const endpoint = lease.browserURL.startsWith('ws:') ? {browserWSEndpoint: lease.browserURL} : {browserURL: lease.browserURL};
+    const browser = await puppeteer.connect({...endpoint, defaultViewport: null});
     try {
       const target = await browser.waitForTarget(async target => {
         if (target.type() !== 'page') return false;
