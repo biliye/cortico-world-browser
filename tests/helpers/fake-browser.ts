@@ -10,6 +10,8 @@
  * 改它的行为（页面表、求值回什么、导航拖多久、建窗口失败……）。
  */
 import { createServer, type Server, type IncomingMessage } from 'node:http';
+import { basename } from 'node:path';
+import { statSync } from 'node:fs';
 import { createHash } from 'node:crypto';
 import type { AddressInfo, Socket } from 'node:net';
 
@@ -32,6 +34,9 @@ export interface FakeBrowserControls {
   navDelayMs: number;
   /** 设了就让 `Page.navigate` 以这个正文回 CDP 错误（站点打不开的现场）。 */
   navError: string | null;
+  navErrorText?: string;
+  disconnectOnNavigate?: boolean;
+  rejectClose?: boolean;
   /** 设了就让一次点击顺手开出一张新页面（`target=_blank` 链接的现场）。 */
   clickOpens: { url: string; title: string } | null;
   /** 让 `Target.createTarget {newWindow:true}` 失败——"建不成窗口退回后台 tab"的现场。 */
@@ -41,6 +46,9 @@ export interface FakeBrowserControls {
   /** `/json/version` 一律 404（新式开关只留 WebSocket 口的浏览器形状）。 */
   versionEndpointDead: boolean;
   versionBrowser: string;
+  profile: string;
+  methods: string[];
+  onCommand?: (method: string, params: Record<string, unknown>) => void;
   // ——— 记录 ———
   /** 非窗口的建页请求收到的 URL（我们只该发 `about:blank`：建页与导航是两步）。 */
   createBodies: string[];
@@ -76,6 +84,8 @@ interface CdpMessage {
 export async function fakeBrowser(): Promise<FakeBrowser> {
   let seq = 0;
   let sessionSeq = 0;
+  let mounted: Array<{ name: string; size: number }> = [];
+  const previous = new Map<string, string>();
   /** sessionId → targetId：会话级的求值要知道自己在哪个页面上。 */
   const sessions = new Map<string, string>();
 
@@ -89,6 +99,8 @@ export async function fakeBrowser(): Promise<FakeBrowser> {
     createWindowFails: false,
     wsDead: false,
     versionEndpointDead: false,
+    profile: '',
+    methods: [],
     versionBrowser: 'Chrome/138.0.0.0',
     createBodies: [],
     windowCreateAttempts: 0,
@@ -110,7 +122,13 @@ export async function fakeBrowser(): Promise<FakeBrowser> {
   const dispatch = async (msg: CdpMessage): Promise<{ result?: unknown; error?: { code: number; message: string } }> => {
     const method = msg.method ?? '';
     const params = msg.params ?? {};
+    controls.methods.push(method);
+    controls.onCommand?.(method, params);
     switch (method) {
+      case 'Browser.getBrowserCommandLine':
+        return { result: { arguments: controls.profile ? ['--user-data-dir=' + controls.profile] : [] } };
+      case 'Page.stopLoading':
+        return { result: {} };
       // ——— 浏览器级 ———
       case 'Target.getTargets':
         return { result: { targetInfos: controls.pages.map((page) => ({ ...page, type: 'page' })) } };
@@ -131,6 +149,7 @@ export async function fakeBrowser(): Promise<FakeBrowser> {
       }
       case 'Target.closeTarget': {
         const targetId = String(params.targetId ?? '');
+        if (controls.rejectClose) return { error: {code:-32000, message:'close rejected'} };
         controls.closed.push(targetId);
         controls.pages = controls.pages.filter((page) => page.targetId !== targetId);
         return { result: {} };
@@ -164,13 +183,27 @@ export async function fakeBrowser(): Promise<FakeBrowser> {
         return { result: {} };
       case 'Page.captureScreenshot':
         return { result: { data: Buffer.from([0x89, 0x50, 0x4e, 0x47]).toString('base64') } };
+      case 'Page.getNavigationHistory': {
+        const page = pageOf(msg.sessionId)!;
+        const entries = previous.has(page.targetId) ? [{id:1}, {id:2}] : [{id:1}];
+        return { result: { currentIndex: entries.length - 1, entries } };
+      }
+      case 'Page.navigateToHistoryEntry': {
+        const page = pageOf(msg.sessionId)!;
+        if (params.entryId !== 1 || !previous.has(page.targetId)) return { error: {code:-32000, message:'Invalid history entry'} };
+        page.url = previous.get(page.targetId)!;
+        previous.delete(page.targetId);
+        controls.backs++;
+        return { result: {} };
+      }
       case 'Page.navigate': {
         const url = String(params.url ?? '');
         controls.navBodies.push(url);
         if (controls.navDelayMs > 0) await sleep(controls.navDelayMs);
+        if (controls.navErrorText) return { result: { frameId: 'frame-1', errorText: controls.navErrorText } };
         if (controls.navError) return { error: { code: -32000, message: controls.navError } };
         const page = pageOf(msg.sessionId);
-        if (page) page.url = url;
+        if (page) { previous.set(page.targetId, page.url); page.url = url; }
         return { result: { frameId: 'frame-1' } };
       }
       case 'Runtime.evaluate': {
@@ -189,11 +222,20 @@ export async function fakeBrowser(): Promise<FakeBrowser> {
         return { result: { root: { nodeId: 1 } } };
       case 'DOM.querySelector': {
         const selector = String(params.selector ?? '');
-        if (selector.includes('没有这个')) return { result: { node: { nodeId: 0 } } };
-        return { result: { node: { nodeId: 2 } } };
+        if (selector.includes('没有这个')) return { result: { nodeId: 0 } };
+        return { result: { nodeId: 2 } };
       }
+      case 'DOM.resolveNode':
+        return { result: { object: { objectId: 'file' } } };
+      case 'Runtime.callFunctionOn':
+        if (params.objectId === 'file') return { result: { result: { objectId: 'check' } } };
+        return { result: { result: { value: { disabled: false, multiple: true, files: mounted } } } };
+      case 'Runtime.releaseObject':
+        return { result: {} };
       case 'DOM.setFileInputFiles': {
+        if (params.nodeId !== 2) return { error: { code: -32000, message: 'Invalid nodeId' } };
         const files = Array.isArray(params.files) ? params.files : [];
+        mounted = files.map(file => ({name: basename(file), size: statSync(file).size}));
         controls.uploads.push({ selector: '', count: files.length });
         return { result: {} };
       }
@@ -243,10 +285,6 @@ export async function fakeBrowser(): Promise<FakeBrowser> {
       const px = /scrollBy\(0, -?(\d+)\)/.exec(expression)?.[1] ?? '3000';
       controls.clicks.push(up ? 'up' : 'down');
       return up ? `scrolled up ${px}px` : `scrolled down ${px}px`;
-    }
-    if (expression.includes('history.back()')) {
-      controls.backs += 1;
-      return null;
     }
     return null;
   };
@@ -304,6 +342,7 @@ export async function fakeBrowser(): Promise<FakeBrowser> {
     const reply = (msg: CdpMessage): void => {
       void (async () => {
         if (typeof msg.id !== 'number') return;
+        if (msg.method === 'Page.navigate' && controls.disconnectOnNavigate) { socket.destroy(); return; }
         const outcome = await dispatch(msg).catch((err: unknown): { result?: unknown; error?: { code: number; message: string } } => ({
           error: { code: -32000, message: err instanceof Error ? err.message : String(err) },
         }));

@@ -48,7 +48,9 @@ cortico-world-browser 的 x.y.z 版本」,就把 Coo 的扩展源改成官方 `h
 - **`external-setup`**：借操作员的浏览器时，要先在那个浏览器里打开远程调试开关（专属实例模式不用）；
 - **`high-cost`**（提示级）：观看视频时每 15 秒投一张画面拼图，还会读字幕与弹幕，token 消耗比普通工具快。
 
-没有声明警示标签：它不持续读取屏幕或键鼠，截图与页面内容只在工具被调用时产生。卡片图标是包内
+市场维护者还为本包标记了 `unsafe` 和 `sensitive-data`。浏览器能打开和上传本地文件、查询书签和历史。专属 profile 隔离登录态，文件权限仍取决于运行账号。视频观看期间会自动采样。
+
+卡片图标是包内
 `assets/icon.svg`，英文界面显示 `Browser`（`cortico.locales.en`）。
 
 ## 怎么装
@@ -65,7 +67,7 @@ cortico-world-browser 的 x.y.z 版本」,就把 Coo 的扩展源改成官方 `h
 1. 填 `worlds.browser.browser`（`chrome` / `edge` / `chromium`），必须是你要操作的那一个；
 2. 按下一节打开那个浏览器的远程调试开关（**专属实例模式跳过这一步**）。
 
-然后启用 `worlds.browser`，时间线应出现 `browser.ready`；Browser 详情页出现「搜索设置」与「B 站授权」面板。
+然后启用 `worlds.browser`，默认会在时间线看到 `browser.ready`；Browser 详情页出现「搜索设置」与「B 站授权」面板。
 
 ## 从源码构建
 
@@ -77,8 +79,8 @@ cortico-world-browser 的 x.y.z 版本」,就把 Coo 的扩展源改成官方 `h
 |---|---|
 | `src/definition.ts` | `WorldDefinition`：id、label、默认配置段、`preflight` |
 | `src/config.ts` | 配置段类型、默认值、控制台配置组 |
-| `src/world.ts` | `World` 实现：起停、通用与视频工具、`webUi()` |
-| `src/cdp-engine.ts` | 包内的 CDP 引擎：浏览器级 WebSocket、扁平会话、端口防探测、闲置回收 |
+| `src/world.ts` | `World` 实现：起停、通用与视频工具、闲置回收、`webUi()` |
+| `src/cdp-engine.ts` | 包内的 CDP 引擎：浏览器级 WebSocket、扁平会话、端口防探测 |
 | `src/browser-discovery.ts` | 借操作员的浏览器时发现调试口（`DevToolsActivePort`，严格匹配） |
 | `src/find-url.ts` | 书签与历史检索（书签 JSON + `node:sqlite` 历史） |
 | `src/search.ts` | `browser_search` 的引擎表、抽取表达式与回执排版（纯函数，不带浏览器） |
@@ -110,17 +112,40 @@ cortico-world-browser 的 x.y.z 版本」,就把 Coo 的扩展源改成官方 `h
 | `ownBrowserHome` | 她的"家"目录。profile 落在 `<home>\Google\Chrome\User Data` |
 | `ownBrowserPort` | 这个实例的调试端口，默认 `9223`（别和 9222 上的日常浏览器撞） |
 | `bringToFront` | 默认 `true`：**允不允许她打断你**（把某个页面搬到你眼前）。这不是"页面能不能播"的开关——她的页面默认在屏幕外，媒体照样播 |
+| `emitReadyEvent` | 默认 `true`。设为 `false` 后，下次启动连接成功不推送 `browser.ready`，连接失败仍推送 `browser.down`。两种浏览器模式均适用 |
 | `searchEngine` | 兼容旧部署的默认引擎。`search.order` 为空时优先使用它；保存新排序后由新排序决定 |
 
 专属实例的调试端口是本 World 自己定的，引擎直连它，不走发现；操作员日常那个浏览器**一行都不用改**。
 
 书签与历史检索在包内（`src/find-url.ts`），历史用 Node 内建的 `node:sqlite` 读（要 Node 22.13+ 或
-23.4+，官方构建自带），不再要求 `sqlite3` 命令在 PATH 上。（开了专属实例时，查的是
-**她自己那个 profile** 的书签与历史。）
+23.4+，官方构建自带），不再要求 `sqlite3` 命令在 PATH 上。专属模式下，书签和历史查询与 Chrome 共用创建 World 时确定的绝对目录。宿主切换工作目录不会改变查询位置。
+
+## 回执长度
+
+| 工具 | 默认回执 | 按需调整 |
+| --- | --- | --- |
+| `browser_open` | 正文 1800 字符，最多 6 个链接 | 用返回的 target 继续读 |
+| `browser_read` | 正文 4000 字符，最多 6 个链接 | `selector` 只读某块，`maxChars` 200–40000，`maxLinks` 0–20，设 0 只读正文 |
+| `browser_search` | 5 条，API 摘要每条最多 240 字符 | `count` 3–20 |
+| `browser_fetch` | 4000 字符 | `maxChars` 200–40000 |
+| `browser_js` | 4000 字符，紧凑 JSON | `maxChars` 200–30000 |
+| `browser_video_comments` | 5 条 | `count` 1–50 |
+
+填表回执不复述输入值，提交回执只确认发起了提交请求。请读回页面核对网站是否接受了提交。浏览器丢弃输入、选项禁用或页面改写值、字段名、所属表单时，工具会取消提交。`browser_type` 操作下拉框时优先精确匹配选项值，找不到时再按标签匹配。多项匹配时停止并提示消歧。
+
+文本字段超出 `maxlength` 时不写入。请求提交时还会检查非空文本的 `minlength`，并在填值过程中提交地址或方式改变时停止。未提交的中间输入可以短于最小长度。
+
+两种点击模式都会拒绝禁用的控件。原生点击前会核对落点，命中行内按钮、链接等独立控件时拒绝点击。此检查依赖页面可识别的控件标记，无法识别所有自定义事件处理。
+
+上传要求提供可读普通文件的绝对路径，多文件要求控件支持多选。设置后会按顺序核对数量、文件名和大小，不比较文件内容。原本有表单和字段名的附件还会复核所属表单、名称及禁用状态。核对失败时，页面可能已自行处理附件，请先查看页面再决定是否重试。
+
+读页时隐藏子树不占正文额度。书签和历史按字面匹配关键词中的 `%` 和 `_`。后退时按浏览器历史条目核对结果，没有上一项会明确提示。
+
+读页与标签列表省略内联数据，展示地址超过 2048 字符会标记截断，仍可用 target 操作。
 
 ## 搜索与正文抓取（0.3.0）
 
-在 Browser World 的「搜索设置」面板拖拽或用上下箭头调整 DeepSeek、Tavily、Bing、搜狗和百度的顺序，并勾选启用项。保存后下次搜索生效。默认取第一个已启用且配置完整的引擎；未填写密钥的 API 引擎自动跳过。
+在 Browser World 的「搜索设置」面板拖拽或用上下箭头调整 DeepSeek、Tavily、Bing、搜狗、百度和 Google 的顺序，并勾选启用项。保存后下次搜索生效。默认取第一个已启用且配置完整的引擎；未填写密钥的 API 引擎自动跳过。
 
 同一面板分别填写 DeepSeek 和 Tavily API key。密钥由宿主写入部署 `.env`，变量名为 `CORTICO_BROWSER_DEEPSEEK_API_KEY`、`CORTICO_BROWSER_TAVILY_API_KEY`；配置和页面状态仅包含是否已配置。无需更换 bot 的模型。
 
@@ -128,7 +153,7 @@ cortico-world-browser 的 x.y.z 版本」,就把 Coo 的扩展源改成官方 `h
 
 「失败后自动切换」默认关闭。开启后，网络失败、超时、限流、服务错误或无效响应会依次尝试后面的可用引擎；成功但无结果、无效参数、鉴权失败、额度不足或主动取消时停止。回执记录实际使用的引擎和前面失败的尝试。各家结果分数不混排。
 
-`browser_fetch {url, engine?, maxChars?}` 按相同顺序选择可用的 DeepSeek / Tavily，调用 DeepSeek Fetch / Tavily Extract，返回 Markdown 正文。默认最多 8000 字符，上限 40000，截断时明确标记；响应读取上限 4 MiB。抓取不打开 tab、不携带本机 cookie；需要登录、交互或 JavaScript 渲染的内容仍走 `browser_open` / `browser_read`。
+`browser_fetch {url, engine?, maxChars?}` 按相同顺序选择可用的 DeepSeek / Tavily，调用 DeepSeek Fetch / Tavily Extract，返回 Markdown 正文。默认最多 4000 字符，上限 40000，截断时明确标记；响应读取上限 4 MiB。抓取不打开 tab、不携带本机 cookie；需要登录、交互或 JavaScript 渲染的内容仍走 `browser_open` / `browser_read`。
 
 配置在 `worlds.browser.search`：`order` 是逗号分隔的引擎 id，`fallbackEnabled` 控制切换，`<engine>.enabled` 控制启用，`tavily.searchDepth` 控制深度。`order` 为空时沿用旧 `searchEngine` 的首选顺序。配置项均由扩展声明，也可以在 World 通用配置表单中编辑。
 
@@ -139,18 +164,21 @@ API 文档：[DeepSeek](https://api-docs.deepseek.com/zh-cn/guides/search/)、[T
 她原话：「浏览器给我的是『打开这个地址、读正文』，没有『搜』这一步，主题一模糊我就只剩猜域名、翻站内导航两条路。」
 `browser_search` 填的就是这一步：一次调用把关键词变成一批**地址**（标题 + 地址 + 一句摘要），她拿地址去 `browser_open`。
 
-网页引擎不需要 API key。2026-10-12 在本机 Chrome 中测得 Google 与 DuckDuckGo 超时，Bing 国内版、搜狗、百度可用；以下选择器来自当天的结果页：
+网页引擎不需要 API key。2026-10-12 在原部署的 Chrome 中，Google 与 DuckDuckGo 超时；Bing 国内版、搜狗、百度可用，以下三者的选择器来自当天的结果页。Google 默认关闭，需在「搜索设置」勾选并保存，也可以设 `search.google.enabled: true`。仅指定引擎或调整排序不会覆盖禁用状态。
 
 | 引擎 | 结果锚点 | 抽到几条 | 地址是 | 摘要 |
 |---|---|---|---|---|
 | Bing 国内版（默认） | `#b_results > li.b_algo h2 a` | 10 | **真地址** | `.b_caption p`，来源站名在 `.tptt` |
 | 搜狗 | `h3 a` | 8 | `sogou.com/link?url=…` 跳转链接 | `.text-layout` / `.space-txt` |
 | 百度 | `#content_left div.result h3 a` | 6 | `baidu.com/link?url=…` 跳转链接 | 有时在 `[class*=abstract]` |
+| Google | `#search a:has(h3)` | 本地示例通过，在线遇验证页 | 预期为结果地址 | `.VwiC3b` 等候选 |
+
+Google 首次使用可能打开同意或验证页。先在该浏览器处理页面，再重试 `browser_search`；若结果页结构不同，应按真实 DOM 调整 `src/search.ts` 中的候选选择器。
 
 跳转链接**直接打开**会落到真页（量过搜狗那条落到知乎文章），但地址上看不出站点；百度更差一点 ——
 实测有跳转链接打开后落回百度自己的页。旧部署默认 Bing 国内版；工具参数 `engine` 可以按次覆盖。
 
-抽取写成「一串锚点选择器，第一个找得到东西的就用」，并留了退路：一条都没抽到时把整页正文交回去，
+抽取写成「一串锚点选择器，第一个找得到东西的就用」，并留了退路：一条都没抽到时附最多 600 字符的正文摘录和 target，
 回执里说清是「引擎换了结构 / 给了验证页」，而不是让她以为搜索坏了。
 
 ## 点链接与「新开的那张页面」
@@ -173,8 +201,9 @@ API 文档：[DeepSeek](https://api-docs.deepseek.com/zh-cn/guides/search/)、[T
 
 引擎的连接是无状态的：World 启动时发现并连上浏览器；连接断了，下一次工具调用自己重连
 （浏览器重启换了端口也认得，发现缓存会清）。没有常驻子进程，也就没有"复用一个已在跑的 proxy"。
-专属实例那一半不变：先探它的 `/json/version`，探得到就复用，探不到才拉起，
-`stop()` 只关自己拉起的进程。
+专属实例仅在端口空闲时启动。若配置的目录是相对路径，World 会在启动时将其转为绝对路径。其他进程报告的相对路径无法证明目录归属，World 不会复用或自动清理这些进程。复用和重连时都会核对 Chrome 类型和实际的 `--user-data-dir`，核验通过后才操作窗口和页面。端口被占用且无法确认归属时，先检查 `ownBrowserPort` 和 `ownBrowserHome`。
+
+新启动的专属 Chrome 带 `--enable-automation`，以便读取启动参数核对目录。浏览器可能显示自动化提示，网站也可能识别出自动化环境。**升级时若旧专属实例无法核验，请保存工作，完全退出该专属 Chrome，再让 World 启动它。** 借用日常浏览器时无需此参数。`stop()` 只关自己拉起的进程。
 
 引擎停机时会顺手关掉**它自己建出来的**那批后台 tab（与当年 proxy 退出时的行为一致）；
 她的窗口与操作员自己的页面不在那批里，不受影响。
@@ -237,8 +266,11 @@ API 文档：[DeepSeek](https://api-docs.deepseek.com/zh-cn/guides/search/)、[T
 没量清的写在 `state/design/cortico-world-browser.md`（独占全屏、多显示器、一个窗口里多 tab 且要展示的
 不是活动 tab）。
 
-上游的 `tabIdleMinutes`（闲置自动关页）管不到这些窗口——上游不认识我们直连建的窗口，所以本 World
-自己补了一份回收（每次工具调用顺便扫一眼，不挂定时器）。
+World 每分钟检查自己开的后台标签，浏览器工具调用前也检查独立窗口。两条路径共用 `tabIdleMinutes` 和观看保护，关页失败会保留归属供重试。同一页并发调用共用一次会话初始化。普通工具使用中的页面免于闲置回收，最后一个调用结束后重新计时。
+
+宿主取消调用时，普通页面工具会在点击、填值提交、挂载附件、导航和关闭等操作前检查取消信号。已经发给浏览器的命令可能仍会生效，请先核对页面，避免重复操作。已按下的鼠标仍会释放，打开或搜索时本次新建的页面会尝试关闭。
+
+视频工具也会在发出站内搜索、播放、跳转和自动抬窗等请求前检查取消信号。无效的视频地址和列表序号不会打断观看。浏览器拒绝关闭视频页时保留绑定，可以暂停或重试。播放面板对借用的页面只停止观看并解绑，页面由操作员手动关闭。
 
 ## 失败怎么念（哪一类，决定贴哪句话）
 
@@ -286,7 +318,9 @@ B 站视频在同一个 Browser World 内，共用进程、profile 与页面登�
 没有字幕的视频只有画面；本模块不提供原始音轨或语音识别。
 
 WebUI 新增「B 站授权」与「播放状态」。已有 profile 登录可点「核验登录」，也可手机扫码；二维码结果只在内存暂存，应用到同一 profile 后清空。
-登出会清除该 Browser profile 的 B 站 cookie，暂停当前视频并回首页，其他网站的 cookie 保留。
+面板分别显示扫码进度和最近一次核验的登录状态。开始写入登录信息前可以「取消扫码」，写入和核验期间请等待结果，此时不能取消或重新扫码。停止 World 后旧二维码作废。
+
+「登出」会暂停当前视频、清除该 Browser profile 的 B 站 cookie 并回首页核验，其他网站的 cookie 保留。视频页已关闭或回收时会重新开页。若未能确认登出，请在授权面板重新核验登录。
 
 专属实例默认在屏幕外工作。播放面板与 B 站视频配置中新增「看视频时自动抬到桌面」
 （`worlds.browser.video.autoBringToFront`，默认 `false`，保存后无需重启）：开始或恢复观看时抬一次，重复播放调用与观察轮询不会反复抢到前面。
@@ -296,13 +330,14 @@ WebUI 新增「B 站授权」与「播放状态」。已有 profile 登录可点
 借操作员浏览器时，新的视频独立窗口可能出现在屏幕上；需要不打扰操作员时使用专属实例。
 
 构建：`pnpm build:webui`；`pnpm prepack` 也会生成随包分发的 `dist/webui.js`。
-开发验收：`pnpm smoke:video` 在独立临时 profile 的无界面 Chrome 中跑本地合成视频，不读取部署或日常浏览器登录态。
+开发验收可运行 `pnpm smoke:pages`，在临时无界面 Chrome 中用本地页面验证真实上传读回、表单、Shadow DOM、同源 iframe、长文截断、Google 示例和导航错误。
+`pnpm smoke:video` 在独立临时 profile 的无界面 Chrome 中跑本地合成视频，不读取部署或日常浏览器登录态。
 
 上游来源与 MIT 许可见 [THIRD_PARTY_NOTICES.md](THIRD_PARTY_NOTICES.md)。
 
 ## 事件
 
-服务状态：`browser.ready` / `browser.down`（内部事件，`flush`）。
+服务状态包含 `browser.ready` 和 `browser.down`。如希望重启 Coo 时保持安静，在 Browser 配置中关闭「连接成功时发送事件」（`worlds.browser.emitReadyEvent`）。状态灯、日志、故障与视频通知保留。
 视频状态：`browser.video.state`（`flush`）；观看观察：`browser.video.scene`（`debounce`，投递时拼图并附字幕与视频历史弹幕）。
 
 **他自己在浏览器里干什么，是拉取式的，不是推的。** 普通浏览活动不做定时采样或推送；视频观察仅在观看中开启。

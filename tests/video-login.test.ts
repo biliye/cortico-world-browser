@@ -37,6 +37,27 @@ describe('QR sign-in into the shared Browser profile', () => {
     expect(jar.load()).toEqual([]);
   });
 
+  it('invalidates a queued authorization when the operator cancels', async () => {
+    const jar = new CookieJar();
+    let check!: () => boolean;
+    let resume!: () => void;
+    const qr = new QrLogin({jar,onAuthorized:async (_, current) => {
+      check = current;
+      await new Promise<void>(resolve => {resume=resolve;});
+    },fetchImpl:async input => String(input).includes('generate')
+      ? Response.json({code:0,data:{url:'https://example.test/qr',qrcode_key:'synthetic'}})
+      : Response.json({data:{code:0,url:'https://example.test/confirm?SESSDATA=synthetic'}})});
+    await qr.start();
+    await vi.advanceTimersByTimeAsync(2000);
+    expect(check()).toBe(true);
+    qr.cancel();
+    expect(check()).toBe(false);
+    resume();
+    await vi.advanceTimersByTimeAsync(0);
+    expect(qr.current.status).toBe('none');
+    expect(jar.load()).toEqual([]);
+  });
+
   it('does not report authorization when applying cookies to Chrome fails', async () => {
     const jar = new CookieJar();
     const qr = new QrLogin({jar,onAuthorized:async () => {throw new Error('browser disconnected');},fetchImpl:async input => {

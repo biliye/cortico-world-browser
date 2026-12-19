@@ -32,9 +32,10 @@ export interface BilibiliSessionOptions {
   timezone: string;
   acquire: VideoBrowserOptions['acquire'];
   touch: (targetId: string) => void;
-  close: (targetId: string) => Promise<void>;
+  /** false 表示借用的页面，只能暂停并解绑。关闭命令失败时抛错以保留绑定。 */
+  close: (targetId: string) => Promise<boolean>;
   /** Supplied only when the host owns a browser window it can display safely. */
-  present?: (targetId: string, by: 'operator' | 'bot') => Promise<string>;
+  present?: (targetId: string, by: 'operator' | 'bot', signal?: AbortSignal) => Promise<string>;
   createBrowser?: (opts: VideoBrowserOptions) => VideoPage;
 }
 
@@ -79,6 +80,8 @@ export class BilibiliSession {
   private lastMontage: { jpeg: Buffer; at: string; cells: number } | null = null;
   private sceneCount = 0;
   private generation = 0;
+  private navigation: { moved: boolean } | null = null;
+  private closing = false;
   private active = false;
   private tail: Promise<unknown> = Promise.resolve();
   private busy = 0;
@@ -98,13 +101,51 @@ export class BilibiliSession {
     return result;
   }
 
-  async mutateTarget<T>(target: string, action: () => Promise<T>): Promise<T> {
+  private async detach(): Promise<void> {
+    this.stopObserving();
+    this.resetVideo();
+    this.currentBvid = null;
+    await this.browser.stop();
+    this.mode = 'idle';
+  }
+
+  /** 导航期间暂停采样并串行化视频操作。没有历史项时，保留原来的播放器和观察。 */
+  async navigateTarget(target: string, action: () => Promise<boolean>): Promise<boolean> {
     if (target !== this.targetId) return action();
     return this.exclusive(async () => {
-      this.stopObserving(); this.resetVideo();
-      await this.browser.stop(); this.mode = 'idle';
-      return action();
+      if (target !== this.targetId) return action();
+      const navigation = { moved: false };
+      this.navigation = navigation;
+      try {
+        const moved = await action();
+        if (moved) navigation.moved = true;
+        return moved;
+      } finally {
+        this.navigation = null;
+        if (navigation.moved && target === this.targetId) await this.detach();
+      }
     });
+  }
+
+  async mutateTarget<T>(target: string, action: () => Promise<T>, signal?: AbortSignal): Promise<T> {
+    if (target !== this.targetId) return action();
+    return this.exclusive(async () => {
+      signal?.throwIfAborted();
+      if (target !== this.targetId) return action();
+      return this.closeBoundPage(action);
+    });
+  }
+
+  /** 关页被拒时保留原绑定。成功回执与页面 close 事件可能按任意顺序到达。 */
+  private async closeBoundPage<T>(action: () => Promise<T>): Promise<T> {
+    this.closing = true;
+    try {
+      const result = await action();
+      await this.detach();
+      return result;
+    } finally {
+      this.closing = false;
+    }
   }
 
   private async runPoll(): Promise<void> {
@@ -124,13 +165,20 @@ export class BilibiliSession {
   constructor(private readonly opts: BilibiliSessionOptions) {
     this.cfg = opts.cfg;
     this.jar = new CookieJar();
-    this.qr = new QrLogin({ jar: this.jar, onAuthorized: (cookies) => this.exclusive(async () => {
+    this.qr = new QrLogin({ jar: this.jar, onAuthorized: (cookies, current, beginApply) => this.exclusive(async () => {
+      // 授权回调排队期间，操作员可能已取消扫码或登出。
+      if (!current()) return;
       await this.openBrowser('bot');
+      if (!current()) return;
       await this.leaveWatching();
+      if (!beginApply()) return;
+      this.identity = { isLogin: false };
+      this.identityVerified = false;
       await this.browser.applyCookies(cookies);
       await this.navigate(HOME_URL);
       this.mode = 'browsing';
       await this.refreshIdentity();
+      return this.identityVerified && this.identity.isLogin;
     }) });
     this.browser = (opts.createBrowser ?? ((o) => new VideoBrowser(o)))({
       cfg: opts.cfg,
@@ -175,15 +223,15 @@ export class BilibiliSession {
 
   private async closeBrowser(by: 'operator' | 'bot'): Promise<string> {
     if (!this.browser.connected && this.mode === 'idle') return '浏览器本来就没开';
-    this.stopObserving();
     const target = this.targetId;
-    if (this.browser.connected) await this.browser.pause().catch(() => {});
-    await this.browser.stop();
-    this.resetVideo();
-    this.currentBvid = null;
-    this.lastPlayback = null;
-    this.mode = 'idle';
-    if (target) await this.opts.close(target);
+    if (target) {
+      const closed = await this.closeBoundPage(async () => {
+        const owned = await this.opts.close(target);
+        if (!owned && this.browser.connected) await this.browser.pause().catch(() => {});
+        return owned;
+      });
+      if (!closed) throw new BrowserRefusal('这个页面不是 Browser 开的，请手动关闭；已经停止观看。');
+    } else await this.detach();
     if (by === 'operator') this.pushState('[视频] 操作员关掉了 B 站页面。');
     return '浏览器窗口已关闭';
   }
@@ -194,8 +242,8 @@ export class BilibiliSession {
     this.stopObserving();
     this.resetVideo();
     this.currentBvid = null;
-    this.lastPlayback = null;
     this.mode = 'idle';
+    if (this.closing) return;
     this.identity = { isLogin: false };
     this.identityVerified = false;
     this.pushState('[视频] 绑定的视频页已关闭或连接断开；可用 browser_video_open 或 browser_video_attach 重新开始。');
@@ -213,24 +261,42 @@ export class BilibiliSession {
     if (this.browser.connected) await this.browser.pause().catch(() => {});
     await this.browser.stop();
     this.mode = 'idle';
+    this.identity = { isLogin: false };
+    this.identityVerified = false;
     this.host = null;
   }
 
   private async refreshIdentity(): Promise<void> {
+    this.identityVerified = false;
     this.identity = this.browser.connected ? await this.browser.identity() : { isLogin: false };
     this.identityVerified = this.browser.connected && !this.identity.detail;
   }
 
-  private async navigate(url: string): Promise<void> {
+  private async navigate(url: string, signal?: AbortSignal): Promise<void> {
+    signal?.throwIfAborted();
     this.stopObserving();
     this.resetVideo();
     this.mode = 'browsing';
-    await this.browser.goto(url);
+    try {
+      await this.browser.goto(url, signal);
+    } catch (err) {
+      if (!this.browser.connected) this.mode = 'idle';
+      throw err;
+    }
+    signal?.throwIfAborted();
   }
 
   /* ---------- state changes ---------- */
 
   private onNavigated(url: string, byWorld: boolean): void {
+    // 主帧可能已换页，但后续等待加载被取消或超时。此时旧观察也必须失效。
+    if (this.navigation) {
+      this.navigation.moved = true;
+      this.stopObserving();
+      this.resetVideo();
+      this.mode = 'browsing';
+      return;
+    }
     // the video page rewrites its own URL (tracking query, part) after load; only another video
     // or a non-video page drops what was loaded for this one
     const bvid = url.match(/\/video\/(BV[0-9A-Za-z]{10})/)?.[1] ?? null;
@@ -270,6 +336,7 @@ export class BilibiliSession {
 
   private resetVideo(): void {
     this.generation++;
+    this.lastPlayback = null;
     this.video = null;
     this.danmaku.clear();
     this.subtitleTracks = [];
@@ -477,42 +544,48 @@ export class BilibiliSession {
   /* ---------- tools ---------- */
 
   tools(): ToolDef[] {
-    const handlers: Record<string, (args: Args) => Promise<ToolOutcome>> = {
-      browser_video_attach: async (a) => {
+    const handlers: Record<string, (args: Args, signal?: AbortSignal) => Promise<ToolOutcome>> = {
+      browser_video_attach: async (a, signal) => {
         const target = String(a.target ?? '');
         if (!target) throw new BrowserRefusal('target 不能为空，使用 browser_tabs 列出的页面 ID');
-        if (this.browser.connected) await this.leaveWatching();
+        if (this.browser.connected) await this.leaveWatching(signal);
+        signal?.throwIfAborted();
         this.stopObserving(); this.resetVideo(); this.mode = 'idle';
-        await this.browser.bind(target);
+        await this.browser.bind(target, signal);
+        if (signal?.aborted) {
+          await this.detach();
+          signal.throwIfAborted();
+        }
         const url = this.browser.url();
         if (!isBilibili(url)) { await this.browser.stop(); throw new BrowserRefusal('只能绑定 bilibili.com 的页面'); }
-        await this.navigate(url);
-        await this.browser.pause();
+        await this.navigate(url, signal);
+        await this.browser.pause(signal);
         this.mode = 'browsing';
         await this.refreshIdentity();
-        const video = /\/video\//.test(url) ? await this.loadVideoPage() : null;
-        return { text: '已绑定视频页 target: ' + this.targetId + (video ? '\n' + this.describeVideo(video) : '') };
+        const video = /\/video\//.test(url) ? await this.loadVideoPage(signal) : null;
+        return { text: '已绑定视频页' + (video ? '\n' + this.describeVideo(video) : '') };
       },
-      browser_video_open: (a) => this.open(a),
-      browser_video_play: (a) => this.play(a),
-      browser_video_pause: () => this.pauseTool(),
-      browser_video_seek: (a) => this.seek(a),
+      browser_video_open: (a, signal) => this.open(a, signal),
+      browser_video_play: (a, signal) => this.play(a, signal),
+      browser_video_pause: (_, signal) => this.pauseTool(signal),
+      browser_video_seek: (a, signal) => this.seek(a, signal),
       browser_video_look: (a) => this.look(a),
-      browser_video_quality: (a) => this.quality(a),
-      browser_video_exit: () => this.exit(),
-      browser_video_search: (a) => this.search(a),
+      browser_video_quality: (a, signal) => this.quality(a, signal),
+      browser_video_exit: (_, signal) => this.exit(signal),
+      browser_video_search: (a, signal) => this.search(a, signal),
       browser_video_related: () => this.related(),
-      browser_video_comments: (a) => this.comments(a),
+      browser_video_comments: (a, signal) => this.comments(a, signal),
     };
     return VIDEO_TOOL_DECLS.map((decl) => ({
       ...decl,
-      handler: async (args: Args) => this.exclusive(async () => {
+      handler: async (args: Args, ctx) => this.exclusive(async () => {
         try {
+          ctx.signal?.throwIfAborted();
           // open and search bring the window up themselves; the rest work on a page that is already there
           if (this.mode === 'idle' && !['browser_video_attach', 'browser_video_open', 'browser_video_search'].includes(decl.name)) {
             return { text: `[${decl.name} 没执行] 浏览器窗口没开;先 browser_video_attach,或直接 browser_video_open / browser_video_search。`, failed: true };
           }
-          const out = await handlers[decl.name](args);
+          const out = await handlers[decl.name](args, ctx.signal);
           if (this.targetId) this.opts.touch(this.targetId);
           out.text += this.targetId ? `\ntarget: ${this.targetId}` : '';
           if (this.mode === 'idle' && this.browser.connected) this.mode = 'browsing';
@@ -525,15 +598,21 @@ export class BilibiliSession {
     }));
   }
 
-  private async loadVideoPage(): Promise<VideoInfo | null> {
+  private async loadVideoPage(signal?: AbortSignal): Promise<VideoInfo | null> {
+    signal?.throwIfAborted();
     await this.browser.waitForVideo();
     for (let i = 0; i < 5; i++) {
+      signal?.throwIfAborted();
       const info = await this.browser.videoInfo();
       if (info) { this.video = info; break; }
       await sleep(400);
     }
     // the subtitle list rides on the player-info response; give it a moment to arrive
-    for (let i = 0; i < 10 && !(this.video && this.browser.playerInfoCid === this.video.cid); i++) await sleep(400);
+    for (let i = 0; i < 10 && !(this.video && this.browser.playerInfoCid === this.video.cid); i++) {
+      signal?.throwIfAborted();
+      await sleep(400);
+    }
+    signal?.throwIfAborted();
     return this.video;
   }
 
@@ -545,24 +624,17 @@ export class BilibiliSession {
     return `《${v.title}》 UP 主 ${v.owner},${fmt(v.duration)},${v.views} 次播放${parts}。${subs};视频弹幕已载入 ${this.danmaku.size} 条(播放中会继续载入)。${desc ? `\n简介:${desc.slice(0, 200)}${desc.length > 200 ? '…' : ''}` : ''}${chapters}`;
   }
 
-  private async open(args: Args): Promise<ToolOutcome> {
+  private async open(args: Args, signal?: AbortSignal): Promise<ToolOutcome> {
     const target = typeof args.target === 'string' ? args.target.trim() : '';
     const p = typeof args.p === 'number' && args.p >= 1 ? Math.round(args.p) : 0;
-    if (this.mode === 'watching' || this.mode === 'paused') await this.leaveWatching();
-    if (!target) {
-      await this.navigate(HOME_URL);
-      await this.refreshIdentity();
-      this.mode = 'browsing';
-      await sleep(1500);
-      this.lastList = await this.browser.listVideos({ max: LIST_MAX });
-      return { text: `已回到 B 站首页。首页上的视频:\n${listText(this.lastList)}` };
-    }
     let url: string;
-    let revealed = '';
-    if (/^\d{1,2}$/.test(target)) {
+    let card: string | undefined;
+    if (!target) {
+      url = HOME_URL;
+    } else if (/^\d{1,2}$/.test(target)) {
       const entry = this.lastList.find((e) => e.n === Number(target));
       if (!entry) throw new BrowserRefusal(`上一次列表里没有第 ${target} 条${this.lastList.length ? `(有 1–${this.lastList.length})` : '(还没有列表,先搜索或看推荐)'}`);
-      if (await this.browser.revealVideo(entry.bvid)) revealed = '(先把那张卡片滚到了画面里)';
+      card = entry.bvid;
       url = entry.url;
     } else if (/^BV[0-9A-Za-z]{10}$/.test(target)) {
       url = `https://www.bilibili.com/video/${target}`;
@@ -572,32 +644,45 @@ export class BilibiliSession {
       if (!/(^|\.)bilibili\.com$/.test(u.hostname) && !/(^|\.)b23\.tv$/.test(u.hostname)) throw new BrowserRefusal('这个窗口只开 bilibili.com 的页面');
       url = u.toString();
     }
-    if (p > 1 && /\/video\//.test(url)) url += (url.includes('?') ? '&' : '?') + `p=${p}`;
-    await this.navigate(url);
+    if (p && /\/video\//.test(url)) {
+      const videoUrl = new URL(url);
+      videoUrl.searchParams.set('p', String(p));
+      url = videoUrl.href;
+    }
+    if (this.mode === 'watching' || this.mode === 'paused') await this.leaveWatching(signal);
+    signal?.throwIfAborted();
+    const revealed = card && await this.browser.revealVideo(card, signal) ? '(先把那张卡片滚到了画面里)' : '';
+    await this.navigate(url, signal);
     await this.refreshIdentity();
+    signal?.throwIfAborted();
     this.mode = 'browsing';
     if (!/\/video\//.test(this.browser.url())) {
       await sleep(1500);
+      signal?.throwIfAborted();
       this.lastList = await this.browser.listVideos({ max: LIST_MAX });
+      if (!target) return { text: `已回到 B 站首页。首页上的视频:\n${listText(this.lastList)}` };
       return { text: `已打开 ${this.browser.url()}${revealed}。${this.lastList.length ? `页面上的视频:\n${listText(this.lastList)}` : ''}` };
     }
-    const info = await this.loadVideoPage();
-    await this.browser.pause();
+    const info = await this.loadVideoPage(signal);
+    await this.browser.pause(signal);
     if (!info) return { text: `已打开 ${this.browser.url()}${revealed},但页面上读不到视频信息(可能不是视频页,或还在加载)。`, failed: true };
     return { text: `已打开视频页${revealed},没有播放。${this.describeVideo(info)}\n要看就 browser_video_play。` };
   }
 
-  private async play(args: Args): Promise<ToolOutcome> {
+  private async play(args: Args, signal?: AbortSignal): Promise<ToolOutcome> {
     const wasWatching = this.mode === 'watching';
     if (!/\/video\//.test(this.browser.url())) throw new BrowserRefusal('当前窗口不是视频页;先 browser_video_open 打开一个视频');
-    if (!this.video) await this.loadVideoPage();
+    if (!this.video) await this.loadVideoPage(signal);
     if (!this.video) throw new BrowserRefusal('当前页面还没有可读取的视频信息');
     const from = typeof args.fromSec === 'number' && args.fromSec >= 0 ? args.fromSec : undefined;
     this.ownChangeUntil = Date.now() + 3000;
-    await this.browser.setWebFullscreen(true);
-    await this.browser.play(from);
+    await this.browser.setWebFullscreen(true, signal);
+    signal?.throwIfAborted();
+    await this.browser.play(from, signal);
     await sleep(600);
     const pb = await this.browser.playback();
+    if (signal?.aborted && this.mode === 'paused') this.mode = 'browsing';
+    signal?.throwIfAborted();
     if (!pb || pb.paused) throw new BrowserRefusal('播放器尚未开始播放，未开启自动观察；可查看页面加载或登录状态');
     this.mode = 'watching';
     this.lastObservedT = pb?.t ?? from ?? 0;
@@ -605,33 +690,34 @@ export class BilibiliSession {
     this.startObserving();
     let presentation = '';
     if (!wasWatching && this.cfg.autoBringToFront) {
-      try { presentation = await this.present('bot'); }
+      try { presentation = await this.present('bot', signal); }
       catch (err) { presentation = `视频继续播放；自动抬窗未成功：${(err as Error).message}`; }
     }
     const o = this.cfg.observe;
     return { text: `开始看${this.video ? `《${this.video.title}》` : ''},从 ${fmt(pb?.t ?? from ?? 0)} 起,画面 ${pb?.width ?? '?'}×${pb?.height ?? '?'}。之后每隔约 ${o.minIntervalSec} 秒自动收到一条观察帧。${presentation ? `\n${presentation}` : ''}` };
   }
 
-  private async present(by: 'operator' | 'bot'): Promise<string> {
+  private async present(by: 'operator' | 'bot', signal?: AbortSignal): Promise<string> {
     if (!this.opts.present) throw new BrowserRefusal('抬窗需要启用她自己的浏览器实例（worlds.browser.ownBrowser）');
     const target = this.targetId;
     if (!target) throw new BrowserRefusal('还没有视频页，请先打开 B 站页面');
-    const message = await this.opts.present(target, by);
+    signal?.throwIfAborted();
+    const message = await this.opts.present(target, by, signal);
     if (by === 'operator') this.pushState(`[视频] 操作员手动展示了视频窗口。${message}`);
     return message;
   }
 
-  private async pauseTool(): Promise<ToolOutcome> {
+  private async pauseTool(signal?: AbortSignal): Promise<ToolOutcome> {
     if (this.mode !== 'watching') return { text: this.mode === 'paused' ? '已经是暂停状态。' : '现在没有在看视频。' };
     this.ownChangeUntil = Date.now() + 3000;
-    await this.browser.pause();
+    await this.browser.pause(signal);
     this.stopObserving();
     this.mode = 'paused';
     const pb = await this.browser.playback();
     return { text: `已暂停,停在 ${fmt(pb?.t ?? 0)}。browser_video_play 继续。` };
   }
 
-  private async seek(args: Args): Promise<ToolOutcome> {
+  private async seek(args: Args, signal?: AbortSignal): Promise<ToolOutcome> {
     if (this.mode !== 'watching' && this.mode !== 'paused') throw new BrowserRefusal('现在没有在看视频;先 browser_video_play');
     const pb = await this.browser.playback();
     if (!pb) throw new BrowserRefusal('页面上没有播放器');
@@ -641,8 +727,17 @@ export class BilibiliSession {
     else throw new BrowserRefusal('给 toSec 或 bySec');
     to = Math.max(0, Math.min(pb.duration || to, to));
     this.ownChangeUntil = Date.now() + 3000;
-    await this.browser.seek(to);
-    if (this.mode === 'paused') { await this.browser.play(); this.mode = 'watching'; }
+    signal?.throwIfAborted();
+    await this.browser.seek(to, signal);
+    if (this.mode === 'paused') {
+      signal?.throwIfAborted();
+      await this.browser.play(undefined, signal);
+      if (signal?.aborted) {
+        this.mode = 'browsing';
+        signal.throwIfAborted();
+      }
+      this.mode = 'watching';
+    }
     this.lastObservedT = to;
     this.samples = [];
     this.prevGray = null;
@@ -660,7 +755,7 @@ export class BilibiliSession {
     return { text: `${fmt(f.t)} 的画面,${where},${f.width}×${f.height}。`, blobs: [{ bytes: Buffer.from(f.jpeg, 'base64'), mime: 'image/jpeg', name: 'look.jpg', fallbackText: `视频画面 ${f.width}×${f.height}` }] };
   }
 
-  private async quality(args: Args): Promise<ToolOutcome> {
+  private async quality(args: Args, signal?: AbortSignal): Promise<ToolOutcome> {
     if (!/\/video\//.test(this.browser.url())) throw new BrowserRefusal('当前窗口不是视频页');
     const want = typeof args.level === 'string' ? args.level.trim() : '';
     const describe = (list: Array<{ label: string; active: boolean }>) => list.map((q) => `${q.label}${q.active ? '(当前)' : ''}`).join(' | ');
@@ -668,37 +763,41 @@ export class BilibiliSession {
     if (!list.length) throw new BrowserRefusal('播放器的画质菜单还没出现(视频还没开始加载)');
     if (!want) return { text: `画质档位:${describe(list)}。` };
     this.ownChangeUntil = Date.now() + 5000;
-    if (!(await this.browser.setQuality(want))) return { text: `菜单里没有包含「${want}」的档位。现有:${describe(list)}。`, failed: true };
+    signal?.throwIfAborted();
+    if (!(await this.browser.setQuality(want, signal))) return { text: `菜单里没有包含「${want}」的档位。现有:${describe(list)}。`, failed: true };
     await sleep(1500);
     list = await this.browser.qualityOptions();
     const pb = await this.browser.playback();
     return { text: `已点「${want}」。现在:${describe(list)};播放器显示 ${pb?.quality || '未知'},画面 ${pb?.width ?? '?'}×${pb?.height ?? '?'}(切换要几秒生效,标「大会员」「登录即享」的档位点了也不会生效)。` };
   }
 
-  private async leaveWatching(): Promise<void> {
+  private async leaveWatching(signal?: AbortSignal): Promise<void> {
+    signal?.throwIfAborted();
     this.ownChangeUntil = Date.now() + 3000;
+    await this.browser.pause(signal).catch(() => { signal?.throwIfAborted(); });
     this.stopObserving();
-    await this.browser.pause().catch(() => {});
-    await this.browser.setWebFullscreen(false).catch(() => {});
     this.mode = 'browsing';
+    signal?.throwIfAborted();
+    await this.browser.setWebFullscreen(false, signal).catch(() => { signal?.throwIfAborted(); });
   }
 
-  private async exit(): Promise<ToolOutcome> {
+  private async exit(signal?: AbortSignal): Promise<ToolOutcome> {
     if (this.mode !== 'watching' && this.mode !== 'paused') return { text: '现在就在逛页面的状态。' };
     const pb = await this.browser.playback();
-    await this.leaveWatching();
+    await this.leaveWatching(signal);
     return { text: `已退出观看,停在 ${fmt(pb?.t ?? 0)},页面留在这个视频。` };
   }
 
-  private async search(args: Args): Promise<ToolOutcome> {
+  private async search(args: Args, signal?: AbortSignal): Promise<ToolOutcome> {
     const keyword = typeof args.keyword === 'string' ? args.keyword.trim() : '';
     if (!keyword) throw new BrowserRefusal('keyword 是空的');
     const page = typeof args.page === 'number' && args.page >= 1 ? Math.round(args.page) : 1;
-    if (this.mode === 'watching' || this.mode === 'paused') await this.leaveWatching();
-    await this.navigate(`https://search.bilibili.com/all?keyword=${encodeURIComponent(keyword)}${page > 1 ? `&page=${page}` : ''}`);
+    if (this.mode === 'watching' || this.mode === 'paused') await this.leaveWatching(signal);
+    await this.navigate(`https://search.bilibili.com/all?keyword=${encodeURIComponent(keyword)}${page > 1 ? `&page=${page}` : ''}`, signal);
     await this.refreshIdentity();
     this.mode = 'browsing';
     await sleep(2000);
+    signal?.throwIfAborted();
     this.lastList = await this.browser.listVideos({ max: LIST_MAX });
     if (!this.lastList.length) return { text: `搜索「${keyword}」的结果页打开了,但页面上没读到视频卡片;用 browser_shot 对这个 target 截图。`, failed: true };
     return { text: `搜索「${keyword}」第 ${page} 页,${this.lastList.length} 条:\n${listText(this.lastList)}\nbrowser_video_open 给序号打开。` };
@@ -714,11 +813,12 @@ export class BilibiliSession {
     return { text: `相关推荐 ${list.length} 条:\n${listText(list)}\nbrowser_video_open 给序号打开。` };
   }
 
-  private async comments(args: Args): Promise<ToolOutcome> {
+  private async comments(args: Args, signal?: AbortSignal): Promise<ToolOutcome> {
     if (!/\/video\//.test(this.browser.url())) throw new BrowserRefusal('当前窗口不是视频页');
-    if (this.mode === 'watching' || this.mode === 'paused') await this.leaveWatching();
-    const count = typeof args.count === 'number' ? Math.max(1, Math.min(50, Math.round(args.count))) : 15;
-    const list = await this.browser.readComments(count);
+    if (this.mode === 'watching' || this.mode === 'paused') await this.leaveWatching(signal);
+    const count = typeof args.count === 'number' ? Math.max(1, Math.min(50, Math.round(args.count))) : 5;
+    signal?.throwIfAborted();
+    const list = await this.browser.readComments(count, signal);
     if (!list.length) return { text: '已滚到评论区,但还没读到评论(可能还在加载,或这个视频关了评论);用 browser_shot 对这个 target 截图。', failed: true };
     return { text: `评论区前 ${list.length} 条:\n${list.map((c, i) => `${i + 1}. ${c.user}${c.likes ? `(赞 ${c.likes})` : ''}:${c.text}`).join('\n')}` };
   }
@@ -738,7 +838,7 @@ export class BilibiliSession {
 
   envPromptVars(): Record<string, string> {
     return {
-      'bilibiliVideo.identity': this.identity.isLogin ? `已登录,账号「${this.identity.uname ?? ''}」` : this.identityVerified ? '未登录' : '尚未核验登录，可在 Browser 的 B 站授权面板核验',
+      'bilibiliVideo.identity': !this.identityVerified ? '尚未核验登录，可在 Browser 的 B 站授权面板核验' : this.identity.isLogin ? `已登录,账号「${this.identity.uname ?? ''}」` : '未登录',
       'bilibiliVideo.state': this.stateLine(),
       'bilibiliVideo.intervalSec': String(this.cfg.observe.minIntervalSec),
       'bilibiliVideo.stallSec': String(this.cfg.playback.stallSec),
@@ -748,11 +848,14 @@ export class BilibiliSession {
   webUi(language: Language = 'zh'): WorldWebUiDecl {
     const en = language === 'en';
     const auth = this.qr.current;
+    const loggedIn = this.identityVerified && this.identity.isLogin;
+    const signingIn = ['pending','scanned','applying'].includes(auth.status);
+    const hint = this.identityVerified ? (en ? 'not signed in' : '未登录') : (en ? 'not verified' : '尚未核验');
     const modeText: Record<Mode, string> = { idle: en ? 'idle' : '未启动', browsing: en ? 'browsing' : '逛页面', watching: en ? 'watching' : '观看中', paused: en ? 'paused' : '已暂停' };
     return {
       label: en ? 'Bilibili video' : 'B 站视频',
       lamps: [
-        { label: en ? 'Sign-in' : '登录', state: this.identity.isLogin ? 'online' : auth.status === 'pending' || auth.status === 'scanned' ? 'loading' : 'offline', hint: this.identity.isLogin ? this.identity.uname : auth.detail ?? (en ? 'not signed in' : '未登录') },
+        { label: en ? 'Sign-in' : '登录', state: loggedIn ? 'online' : signingIn ? 'loading' : 'offline', hint: loggedIn ? this.identity.uname : auth.detail ?? this.identity.detail ?? hint },
         { label: en ? 'Browser' : '浏览器', state: this.browser.connected ? 'online' : this.startError ? 'error' : 'offline', hint: this.startError ?? (this.browser.connected ? this.browser.url() : en ? 'closed; open it from the playback panel' : '没开;在「播放状态」面板里打开') },
         { label: en ? 'Playback' : '播放', state: this.mode === 'watching' ? 'online' : 'offline', hint: this.stateLine() },
       ],
@@ -774,20 +877,33 @@ export class BilibiliSession {
     if (panel === 'auth') {
       if (method === 'state') {
         const s = this.qr.current;
-        return { status: s.status, detail: s.detail ?? this.identity.detail ?? null, verified: this.identityVerified, startedAt: s.startedAt ?? null, uname: this.identity.uname ?? null, isLogin: this.identity.isLogin, expiresAt: null };
+        const isLogin = this.identityVerified && this.identity.isLogin;
+        const status = s.status === 'authorized' && !isLogin ? 'none' : s.status;
+        return { status, detail: s.detail ?? this.identity.detail ?? null, verified: this.identityVerified, startedAt: s.startedAt ?? null, uname: isLogin ? this.identity.uname ?? null : null, isLogin, expiresAt: null };
       }
       if (method === 'start') { await this.qr.start(); return { ok: true }; }
+      if (method === 'cancel') { this.qr.cancel(); return { ok: true }; }
       if (method === 'logout') return this.exclusive(async () => {
-        this.qr.logout();
-        if (this.browser.connected) {
-          await this.leaveWatching();
+        this.qr.cancel();
+        this.identityVerified = false;
+        try {
+          if (this.browser.connected) await this.leaveWatching();
           await this.browser.clearCookies();
           await this.navigate(HOME_URL);
+          await this.refreshIdentity();
+        } catch (err) {
+          throw new BrowserRefusal('未确认 B 站登出，请重新核验登录。' + (err as Error).message);
         }
-        await this.refreshIdentity();
+        if (!this.identityVerified) throw new BrowserRefusal('未确认 B 站登出，请重新核验登录。');
+        if (this.identity.isLogin) throw new BrowserRefusal('B 站登出未完成，核验时仍处于登录状态。');
         return {ok: true};
       });
-      if (method === 'refresh') return this.exclusive(async () => { await this.openBrowser('bot'); await this.refreshIdentity(); return { isLogin: this.identity.isLogin, uname: this.identity.uname ?? null }; });
+      if (method === 'refresh') return this.exclusive(async () => {
+        this.identityVerified = false;
+        if (!this.browser.connected || this.mode === 'idle') await this.openBrowser('bot');
+        else await this.refreshIdentity();
+        return { isLogin: this.identityVerified && this.identity.isLogin, uname: this.identity.uname ?? null };
+      });
       if (method === 'qr') {
         const text = this.qr.current.qrText;
         if (!text) throw new Error('没有待扫的二维码');

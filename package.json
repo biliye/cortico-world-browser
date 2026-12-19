@@ -70,6 +70,7 @@
     "test": "vitest run",
     "typecheck": "tsc --noEmit",
     "smoke": "tsx scripts/smoke.ts",
+    "smoke:pages": "tsx scripts/smoke-pages.ts",
     "smoke:video": "tsx scripts/smoke-video.ts",
     "smoke:search-ui": "node scripts/smoke-search-ui.mjs",
     "smoke:player-ui": "node scripts/smoke-player-ui.mjs",

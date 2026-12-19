@@ -12,7 +12,7 @@ import {
 } from '../src/search.ts';
 
 describe('搜索：地址与引擎', () => {
-  it('三个引擎的结果页地址，关键词都编码进去', () => {
+  it('网页引擎的结果页地址，关键词都编码进去', () => {
     expect(searchUrl('bing', '怎么挑机械键盘')).toBe(
       `https://cn.bing.com/search?q=${encodeURIComponent('怎么挑机械键盘')}`,
     );
@@ -20,17 +20,17 @@ describe('搜索：地址与引擎', () => {
     expect(searchUrl('baidu', 'a b')).toContain('baidu.com/s?wd=a%20b');
   });
 
-  it('只认量过能用的三个引擎名', () => {
+  it('引擎名与注册表一致', () => {
     expect(isSearchEngineId('bing')).toBe(true);
     expect(isSearchEngineId('sogou')).toBe(true);
     expect(isSearchEngineId('baidu')).toBe(true);
-    // 这两个在这台机器上打不开（2026-10-12 量到），所以它们不在表里。
-    expect(isSearchEngineId('google')).toBe(false);
+    expect(isSearchEngineId('google')).toBe(true);
+    expect(searchUrl('google', 'a & b')).toBe('https://www.google.com/search?q=a%20%26%20b');
     expect(isSearchEngineId('duckduckgo')).toBe(false);
-    expect(Object.keys(SEARCH_ENGINES).sort()).toEqual(['baidu', 'bing', 'sogou']);
+    expect(Object.keys(SEARCH_ENGINES).sort()).toEqual(['baidu', 'bing', 'google', 'sogou']);
   });
 
-  it('条数：默认 10，夹在 3 到 20 之间', () => {
+  it('条数：默认 5，夹在 3 到 20 之间', () => {
     expect(clampCount(undefined)).toBe(SEARCH_COUNT_DEFAULT);
     expect(clampCount(Number.NaN)).toBe(SEARCH_COUNT_DEFAULT);
     expect(clampCount(1)).toBe(3);
@@ -40,7 +40,7 @@ describe('搜索：地址与引擎', () => {
   });
 
   it('抽取表达式是能解析的 JS，并带上了这个引擎的选择器与条数', () => {
-    for (const engine of ['bing', 'sogou', 'baidu'] as const) {
+    for (const engine of ['bing', 'sogou', 'baidu', 'google'] as const) {
       const expression = searchExpression(engine, 5);
       expect(() => new Function(`return ${expression}`)).not.toThrow();
       expect(expression).toContain(SEARCH_ENGINES[engine].anchors[0]);
@@ -83,6 +83,7 @@ describe('搜索：把页面回的东西收成条目', () => {
   });
 
   it('搜狗/百度的跳转链接标出来，Bing 的真地址不会', () => {
+    expect(isRedirectLink('baidu', 'https://notbaidu.com/link?url=x')).toBe(false);
     expect(isRedirectLink('bing', 'https://www.sogou.com/link?url=x')).toBe(false);
     expect(isRedirectLink('sogou', 'https://www.sogou.com/link?url=x')).toBe(true);
     expect(isRedirectLink('sogou', 'https://zhuanlan.zhihu.com/p/1')).toBe(false);
@@ -104,7 +105,7 @@ describe('搜索：回执', () => {
 
   it('每条都给标题、地址与摘要，并说清用 browser_open 按地址开', () => {
     const text = renderSearch('bing', '怎么挑机械键盘', harvest, { target: 'T9' });
-    expect(text).toContain('搜索「怎么挑机械键盘」（Bing 国内版）：2 条');
+    expect(text).toContain('搜索「怎么挑机械键盘」：2 条');
     expect(text).toContain('1. 机械键盘推荐：青轴、红轴怎么选 - 知乎');
     expect(text).toContain('https://zhuanlan.zhihu.com/p/257307801');
     expect(text).toContain('[知乎专栏] 一句话摘要');
@@ -156,6 +157,13 @@ describe('搜索：回执', () => {
     expect(text).toContain('一条都没抽出来');
     expect(text).toContain('换了页面结构');
     expect(text).toContain('请完成下列验证');
+  });
+
+  it('Google 验证提示只在没有结果时出现，正文摘录有上限', () => {
+    const text = renderSearch('google', 'x', { anchors: 0, hits: [], url: '', title: '' }, {target:'T4', fallbackText:'x'.repeat(3000)});
+    expect(text).toContain('同意页');
+    expect(text).not.toContain('x'.repeat(601));
+    expect(renderSearch('google', 'x', harvest, {target:'T4'})).not.toContain('同意页');
   });
 
   it('有锚点但没能组成条目时，回执说清是「候选有、条目没有」', () => {

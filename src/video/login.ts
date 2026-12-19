@@ -18,7 +18,7 @@ export interface StoredCookie {
   expires?: number;
 }
 
-export type QrStatus = 'none' | 'pending' | 'scanned' | 'authorized' | 'expired' | 'error';
+export type QrStatus = 'none' | 'pending' | 'scanned' | 'applying' | 'authorized' | 'expired' | 'error';
 
 export interface QrState {
   status: QrStatus;
@@ -77,7 +77,7 @@ export function cookiesFromConfirmUrl(url: string): StoredCookie[] {
 }
 
 export interface QrLoginOptions {
-  onAuthorized?: (cookies: StoredCookie[]) => Promise<void>;
+  onAuthorized?: (cookies: StoredCookie[], current: () => boolean, beginApply: () => boolean) => Promise<boolean | void>;
   jar: CookieJar;
   onChange?: (state: QrState) => void;
   fetchImpl?: typeof fetch;
@@ -104,7 +104,9 @@ export class QrLogin {
   }
 
   async start(): Promise<QrState> {
+    this.requireCancellable();
     this.stopPolling();
+    this.set({status:'none'});
     const revision = this.revision;
     try {
       const r = await this.f(GENERATE_URL, { headers: { 'user-agent': UA }, signal: AbortSignal.timeout(15_000) });
@@ -121,16 +123,23 @@ export class QrLogin {
     return this.state;
   }
 
-  logout(): void {
+  cancel(): void {
+    this.requireCancellable();
+    this.stop();
+  }
+
+  private requireCancellable(): void {
+    if (this.state.status === 'applying') throw new Error('正在写入并核验登录，无法取消或重新扫码。请稍后核验登录，必要时登出。');
+  }
+
+  stop(): void {
     this.stopPolling();
-    this.opts.jar.clear();
     this.set({ status: 'none' });
   }
 
-  stop(): void { this.stopPolling(); }
-
   private stopPolling(): void {
     this.revision++;
+    this.key = '';
     this.opts.jar.clear();
     if (this.timer) clearTimeout(this.timer);
     this.timer = null;
@@ -156,10 +165,15 @@ export class QrLogin {
         if (!cookies.some((c) => c.name === 'SESSDATA')) throw new Error('确认成功但响应里没有 SESSDATA');
         const kept = this.opts.jar.load().filter((c) => !cookies.some((n) => n.name === c.name));
         this.opts.jar.save([...kept, ...cookies]);
-        await this.opts.onAuthorized?.(this.opts.jar.load());
-        this.opts.jar.clear();
+        const current = () => revision === this.revision;
+        const verified = await this.opts.onAuthorized?.(this.opts.jar.load(), current, () => {
+          if (!current()) return false;
+          this.set({ status: 'applying' });
+          return true;
+        });
         if (revision !== this.revision) return;
-        this.set({ status: 'authorized' });
+        this.opts.jar.clear();
+        this.set({ status: verified === false ? 'none' : 'authorized' });
         return;
       }
       if (code === 86038) { this.set({ status: 'expired', detail: '二维码已过期,重新生成一个。' }); return; }
@@ -167,8 +181,8 @@ export class QrLogin {
       if (this.state.startedAt && Date.now() - Date.parse(this.state.startedAt) > QR_LIFETIME_MS) { this.set({ status: 'expired', detail: '二维码已过期,重新生成一个。' }); return; }
       this.schedule();
     } catch (err) {
-      this.opts.jar.clear();
       if (revision !== this.revision) return;
+      this.opts.jar.clear();
       this.set({ status: 'error', detail: `轮询失败:${(err as Error).message}` });
     }
   }

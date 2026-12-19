@@ -94,10 +94,15 @@ export class SearchApi {
     const data = await this.post(provider, provider === 'deepseek' ? 'fetch' : 'extract', key,
       provider === 'deepseek' ? { url } : { urls: [url], format: 'markdown', extract_depth: 'basic' }, timeoutMs, signal);
     if (provider === 'deepseek') {
-      if (!text(data.content).trim()) throw new SearchApiError('DeepSeek 未返回网页正文。');
-      return { title: text(data.title), url, content: text(data.content) };
+      if (typeof data.content !== 'string') throw new SearchApiError('DeepSeek 缺少有效的 content 字段。', true);
+      if (!data.content.trim()) throw new SearchApiError('DeepSeek 未返回网页正文。');
+      return { title: text(data.title), url, content: data.content };
     }
-    const result = record(Array.isArray(data.results) ? data.results[0] : null);
+    if (!Array.isArray(data.results)) throw new SearchApiError('Tavily 缺少 results 数组。', true);
+    const result = record(data.results[0]);
+    if (data.results.length && typeof result.raw_content !== 'string') {
+      throw new SearchApiError('Tavily 缺少有效的 raw_content 字段。', true);
+    }
     if (!text(result.raw_content).trim()) throw new SearchApiError('Tavily 未能抓取该网页；可用浏览器打开读取。');
     return { title: text(result.title), url, content: text(result.raw_content) };
   }

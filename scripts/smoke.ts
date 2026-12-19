@@ -160,8 +160,7 @@ if (own) {
 
 const engine = new CdpEngine({
   browser,
-  ...(own ? { fixedPort: cdpPort } : {}),
-  tabIdleMinutes: 15,
+  ...(ownBrowser ? { fixedPort: cdpPort, verifyEndpoint: ownBrowser.verify.bind(ownBrowser) } : {}),
 });
 
 console.log(own ? `引擎直连她的实例（127.0.0.1:${cdpPort}）` : `引擎按配置发现 ${browser} 的调试口`);
@@ -186,7 +185,7 @@ console.log('开始走一遍：');
 async function openAndRead(url: string, maxChars = 1200): Promise<string> {
   let target: string;
   if (own) {
-    const created = await createWindow(cdpPort, 'about:blank', 5000);
+    const created = await createWindow(engine.socketEndpoint, 'about:blank', 5000);
     target = created.targetId;
     console.log(`  开了她的窗口：target=${target}`);
   } else {
@@ -213,7 +212,7 @@ if (own) {
     const target = await openAndRead(mediaUrl);
 
     // ① 窗口该在屏幕外：她自己干活不该占他的屏幕。
-    const placed = await windowBounds(cdpPort, target, 5000);
+    const placed = await windowBounds(engine.socketEndpoint, target, 5000);
     console.log(`  窗口位置：${JSON.stringify(placed)}`);
     const offscreen = placed.left < 0 || placed.top < 0;
 
@@ -229,8 +228,8 @@ if (own) {
     console.log(`  截图：${shot.length} 字节，写到 ${shotPath}`);
 
     // ③ "搬到他眼前"：窗口回屏幕内 + 激活 + 抬到别人窗口之上。
-    const shown = await showTarget(cdpPort, target, 5000);
-    const after = await windowBounds(cdpPort, target, 5000);
+    const shown = await showTarget(engine.socketEndpoint, target, 5000);
+    const after = await windowBounds(engine.socketEndpoint, target, 5000);
     console.log(`  showTarget 之后：visibility=${shown.visibility} 窗口=${JSON.stringify(after)}`);
     console.log(
       `  抬窗口：attempted=${shown.raise.attempted} ok=${shown.raise.ok} 原本隐藏=${shown.raise.wasHidden} ` +
@@ -280,7 +279,7 @@ async function searchSmoke(id: SearchEngineId): Promise<boolean> {
   const query = '怎么挑机械键盘';
   let target: string;
   if (own) {
-    const created = await createWindow(cdpPort, 'about:blank', 5000);
+    const created = await createWindow(engine.socketEndpoint, 'about:blank', 5000);
     target = created.targetId;
   } else {
     target = await engine.openBlank(30000);

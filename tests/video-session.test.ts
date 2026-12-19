@@ -33,8 +33,8 @@ class Player {
   async videoInfo(): Promise<VideoInfo> {
     return {bvid:'BV1234567890',aid:1,cid:42,title:'合并验证',owner:'测试',duration:1000,p:1,parts:[],desc:'',views:1,chapters:[]};
   }
-  async identity() { return {isLogin:this.account,uname:this.account ? '共享账号' : undefined}; }
-  async clearCookies() { this.account = false; }
+  async identity(): ReturnType<VideoPage['identity']> { return {isLogin:this.account,uname:this.account ? '共享账号' : undefined}; }
+  async clearCookies() { await this.ensure(); this.account = false; }
   async applyCookies() { this.account = true; }
   async setWebFullscreen() {}
   time() { return this.position + (this.paused ? 0 : (Date.now()-this.startedAt)/1000); }
@@ -57,15 +57,24 @@ let player: Player;
 let host: FakeHost;
 let cfg: typeof VIDEO_DEFAULTS;
 let present: ReturnType<typeof vi.fn>;
+let closePage: ReturnType<typeof vi.fn<() => Promise<boolean>>>;
 
-async function call(name: string, args: Record<string,unknown> = {}) {
+async function call(name: string, args: Record<string,unknown> = {}, signal?: AbortSignal) {
   const tool = session.tools().find(t=>t.name === 'browser_video_'+name)!;
-  const pending = tool.handler(args, {} as never);
+  const pending = tool.handler(args, {signal} as never);
   await vi.advanceTimersByTimeAsync(700);
   return pending as Promise<{text:string; failed?:boolean}>;
 }
 
 async function panel(name: string, method: string): Promise<Record<string,unknown>> { return await session.webUi().invoke!(name,method,[]) as Record<string,unknown>; }
+
+it('分 P 覆盖旧参数，保留其他查询和片段，也能切回第一 P', async () => {
+  for (const p of [3, 1]) {
+    const target = 'https://www.bilibili.com/video/BV1234567890?t=2&p=4#player';
+    expect((await call('open', {target, p})).failed).not.toBe(true);
+    expect(player.address).toBe('https://www.bilibili.com/video/BV1234567890?t=2&p=' + p + '#player');
+  }
+});
 
 async function watching() {
   expect((await call('open',{target:'BV1234567890'})).failed).not.toBe(true);
@@ -77,10 +86,11 @@ beforeEach(async () => {
   host = new FakeHost();
   cfg = structuredClone(VIDEO_DEFAULTS);
   present = vi.fn(async () => '窗口已展示');
+  closePage = vi.fn(async () => true);
   session = new BilibiliSession({
     cfg,timezone:'Asia/Shanghai', present,
     acquire:async () => ({targetId:'video-1',browserURL:'http://127.0.0.1:1'}),
-    touch:() => {},close:async () => {},
+    touch:() => {},close:closePage,
     createBrowser:opts => { player = new Player(opts); return player as unknown as VideoPage; },
   });
   await session.start(host);
@@ -88,12 +98,167 @@ beforeEach(async () => {
 afterEach(async () => { await session.stop(); vi.useRealTimers(); });
 
 describe('Browser Bilibili session', () => {
+  it('面板关页失败可重试，借来的页面只暂停和解绑', async () => {
+    await watching();
+    closePage.mockRejectedValueOnce(new Error('close rejected'));
+    await expect(panel('player','browser-close')).rejects.toThrow('close rejected');
+    expect(session.protects('video-1')).toBe(true);
+    await panel('player','browser-close');
+    expect(session.targetId).toBeNull();
+    await watching();
+    closePage.mockResolvedValueOnce(false);
+    await expect(panel('player','browser-close')).rejects.toThrow('请手动关闭');
+    expect(player.paused).toBe(true);
+    expect(session.targetId).toBeNull();
+  });
+
+  it('播放请求已发出后取消，不启动新观察或自动抬窗', async () => {
+    await call('open',{target:'BV1234567890'});
+    cfg.autoBringToFront = true;
+    const ctrl = new AbortController();
+    const play = player.play.bind(player);
+    vi.spyOn(player,'play').mockImplementationOnce(async () => {await play(); ctrl.abort();});
+    await call('play',{},ctrl.signal);
+    await vi.advanceTimersByTimeAsync(20_000);
+    expect(host.deferred).toHaveLength(0);
+    expect(present).not.toHaveBeenCalled();
+  });
+
+  it('关闭被拒绝时仍能暂停原视频，重试成功才解绑并清空进度', async () => {
+    await watching();
+    await expect(session.mutateTarget('video-1', async () => {throw new Error('close rejected');})).rejects.toThrow('close rejected');
+    expect(session.protects('video-1')).toBe(true);
+    expect((await call('pause')).failed).toBeFalsy();
+    expect(player.paused).toBe(true);
+    await session.mutateTarget('video-1', async () => {});
+    expect(await panel('player','state')).toMatchObject({mode:'idle', playback:null});
+  });
+
+  it('打开无效列表序号或站外地址不会打断观看', async () => {
+    await watching();
+    for (const target of ['9','https://example.org/']) {
+      expect((await call('open',{target})).failed).toBe(true);
+      expect(player.paused).toBe(false);
+      expect(session.protects('video-1')).toBe(true);
+    }
+  });
+
+  it('全屏切换期间取消，不再播放、观察或抬窗', async () => {
+    await call('open',{target:'BV1234567890'});
+    cfg.autoBringToFront = true;
+    const ctrl = new AbortController();
+    vi.spyOn(player,'setWebFullscreen').mockImplementationOnce(async () => ctrl.abort());
+    await call('play',{},ctrl.signal);
+    expect(player.paused).toBe(true);
+    expect(session.protects('video-1')).toBe(false);
+    expect(present).not.toHaveBeenCalled();
+  });
+
+  it('读取进度时取消跳转，不改变进度或恢复播放', async () => {
+    await watching();
+    await call('pause');
+    const ctrl = new AbortController();
+    const playback = player.playback.bind(player);
+    vi.spyOn(player,'playback').mockImplementationOnce(async () => {ctrl.abort(); return playback();});
+    const seek = vi.spyOn(player,'seek');
+    await call('seek',{toSec:50},ctrl.signal);
+    expect(seek).not.toHaveBeenCalled();
+    expect(player.paused).toBe(true);
+  });
+
+  it('退出观看时取消视频搜索，不发出查询导航', async () => {
+    await watching();
+    const ctrl = new AbortController();
+    vi.spyOn(player,'setWebFullscreen').mockImplementationOnce(async () => ctrl.abort());
+    const go = vi.spyOn(player,'goto');
+    const pending = call('search',{keyword:'fixture'},ctrl.signal);
+    await vi.advanceTimersByTimeAsync(3000);
+    await pending;
+    expect(go).not.toHaveBeenCalled();
+  });
+
+  const scan = async () => {
+    const qr = (session as unknown as {qr: {f: typeof fetch}}).qr;
+    qr.f = async input => String(input).includes('generate')
+      ? Response.json({code:0,data:{url:'https://example.test/qr',qrcode_key:'synthetic'}})
+      : Response.json({data:{code:0,url:'https://example.test/confirm?SESSDATA=synthetic'}});
+    await panel('auth','start');
+  };
+
+  it('无上一项保留视频保护和暂停能力，成功换页后解除绑定', async () => {
+    await watching();
+    expect(await session.navigateTarget('video-1',async () => false)).toBe(false);
+    expect(session.protects('video-1')).toBe(true);
+    expect((await call('pause')).failed).toBeFalsy();
+    expect(player.paused).toBe(true);
+    expect(await session.navigateTarget('video-1',async () => true)).toBe(true);
+    expect(session.targetId).toBeNull();
+  });
+
+  it('导航失败时按主帧是否已经换页决定解绑', async () => {
+    await watching();
+    await expect(session.navigateTarget('video-1', async () => { throw new Error('cancel'); })).rejects.toThrow('cancel');
+    expect(session.protects('video-1')).toBe(true);
+    await expect(session.navigateTarget('video-1', async () => {
+      player.opts.onNavigated('https://example.org',false);
+      throw new Error('timeout');
+    })).rejects.toThrow('timeout');
+    expect(session.targetId).toBeNull();
+  });
+
+  it('扫码后的登录状态以最近一次身份核验为准', async () => {
+    player.account = false;
+    vi.spyOn(player,'applyCookies').mockResolvedValueOnce(undefined);
+    await scan();
+    await vi.advanceTimersByTimeAsync(2000);
+    expect(await panel('auth','state')).toMatchObject({status:'none',isLogin:false,verified:true});
+    await scan();
+    await vi.advanceTimersByTimeAsync(2000);
+    expect(await panel('auth','state')).toMatchObject({status:'authorized',isLogin:true,verified:true});
+    player.account = false;
+    await panel('auth','refresh');
+    expect(await panel('auth','state')).toMatchObject({status:'none',isLogin:false,verified:true});
+    vi.spyOn(player,'identity').mockResolvedValueOnce({isLogin:false,detail:'offline'});
+    await scan();
+    await vi.advanceTimersByTimeAsync(2000);
+    expect(await panel('auth','state')).toMatchObject({status:'none',isLogin:false,verified:false,detail:'offline'});
+  });
+
+  it('扫码写入中拒绝取消和重复扫码，随后完成核验', async () => {
+    let release!: () => void;
+    const gate = new Promise<void>(resolve => {release=resolve;});
+    const write = vi.spyOn(player,'applyCookies').mockImplementation(async () => {await gate; player.account=true;});
+    player.account = false;
+    await scan();
+    await vi.advanceTimersByTimeAsync(2000);
+    try {
+      expect(write).toHaveBeenCalledOnce();
+      expect(await panel('auth','state')).toMatchObject({status:'applying',verified:false});
+      await expect(panel('auth','cancel')).rejects.toThrow('无法取消');
+      await expect(panel('auth','start')).rejects.toThrow('重新扫码');
+    } finally { release(); }
+    await vi.advanceTimersByTimeAsync(0);
+    expect(await panel('auth','state')).toMatchObject({verified:true,isLogin:true});
+    expect(write).toHaveBeenCalledOnce();
+  });
+
+  it('停止后重新启动不会展示或轮询旧码', async () => {
+    const write = vi.spyOn(player,'applyCookies');
+    await scan();
+    await session.stop();
+    await session.start(host);
+    expect(await panel('auth','state')).toMatchObject({status:'none',startedAt:null});
+    await expect(panel('auth','qr')).rejects.toThrow('没有待扫');
+    await vi.advanceTimersByTimeAsync(4000);
+    expect(write).not.toHaveBeenCalled();
+  });
+
   it('keeps automatic display off by default while manual display remains available', async () => {
     await watching();
     expect(present).not.toHaveBeenCalled();
     expect(await panel('player', 'state')).toMatchObject({ autoBringToFront: false, canPresent: true });
     expect(await panel('player', 'browser-show')).toMatchObject({ message: '窗口已展示' });
-    expect(present).toHaveBeenCalledWith('video-1', 'operator');
+    expect(present).toHaveBeenCalledWith('video-1', 'operator', undefined);
     expect(host.events.some(e => e.text.includes('操作员手动展示'))).toBe(true);
   });
 
@@ -101,7 +266,7 @@ describe('Browser Bilibili session', () => {
     cfg.autoBringToFront = true;
     await watching();
     expect(present).toHaveBeenCalledTimes(1);
-    expect(present).toHaveBeenCalledWith('video-1', 'bot');
+    expect(present).toHaveBeenCalledWith('video-1', 'bot', undefined);
     await call('play');
     expect(present).toHaveBeenCalledTimes(1);
     await call('pause');
@@ -211,6 +376,34 @@ describe('Browser Bilibili session', () => {
     const state = await panel('auth','state');
     expect(state).toMatchObject({isLogin:false,uname:null});
     expect(player.account).toBe(false);
+  });
+
+  it.each(['close','reclaim'])('视频页断开后仍清理登录并复核 (%s)', async reason => {
+    await panel('auth','refresh');
+    if (reason === 'close') await panel('player','browser-close');
+    else await session.mutateTarget('video-1', async () => {});
+    expect(player.connected).toBe(false);
+    await panel('auth','cancel');
+    expect(player.connected).toBe(false);
+    expect(player.account).toBe(true);
+    const clear = vi.spyOn(player, 'clearCookies');
+    expect(await panel('auth','logout')).toEqual({ok:true});
+    expect(clear).toHaveBeenCalledOnce();
+    expect(await panel('auth','state')).toMatchObject({verified:true,isLogin:false});
+    expect(await panel('auth','refresh')).toMatchObject({isLogin:false});
+  });
+
+  it('连接失败、仍有登录态或无法核验时不能确认登出', async () => {
+    await panel('auth','refresh');
+    await panel('player','browser-close');
+    vi.spyOn(player,'ensure').mockRejectedValueOnce(new Error('offline'));
+    await expect(panel('auth','logout')).rejects.toThrow(/未确认.*offline/);
+    expect(player.account).toBe(true);
+    vi.spyOn(player,'clearCookies').mockResolvedValueOnce(undefined);
+    await expect(panel('auth','logout')).rejects.toThrow(/仍处于登录/);
+    vi.spyOn(player,'identity').mockResolvedValueOnce({isLogin:false,detail:'offline'});
+    await expect(panel('auth','logout')).rejects.toThrow(/未确认/);
+    expect(await panel('auth','state')).toMatchObject({verified:false});
   });
 
   it('drops in-flight capture and deferred work after stop', async () => {

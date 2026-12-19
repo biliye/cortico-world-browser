@@ -7,7 +7,7 @@ import type { WebUiClientBundle, WebUiPanel, WebUiPanelContext } from 'cortico/w
 import { searchPanel } from './search-panel.ts';
 
 interface AuthState {
-  status: 'none' | 'pending' | 'scanned' | 'authorized' | 'expired' | 'error';
+  status: 'none' | 'pending' | 'scanned' | 'applying' | 'authorized' | 'expired' | 'error';
   detail: string | null;
   startedAt: string | null;
   uname: string | null;
@@ -16,11 +16,10 @@ interface AuthState {
   expiresAt: string | null;
 }
 
-const AUTH_TEXT: Record<AuthState['status'], string> = {
-  none: '未登录',
+const AUTH_TEXT: Partial<Record<AuthState['status'], string>> = {
   pending: '等待扫码',
   scanned: '已扫码,等手机确认',
-  authorized: '已登录',
+  applying: '正在写入并核验登录',
   expired: '二维码过期',
   error: '出错',
 };
@@ -36,6 +35,7 @@ const authPanel: WebUiPanel = {
     const err = ui.msgline();
     card.body.append(body, qrBox, err);
     let polling = false;
+    let revision = 0;
     let shownQrAt: string | null = null;
 
     const act = async (method: string) => {
@@ -45,6 +45,7 @@ const authPanel: WebUiPanel = {
         await load();
       } catch (e) {
         err.textContent = String(e);
+        await load().catch(() => {});
       }
     };
 
@@ -54,7 +55,7 @@ const authPanel: WebUiPanel = {
       qrBox.replaceChildren();
       if (!startedAt) return;
       const blob = await ctx.invokeBinary('qr');
-      if (ctx.signal.aborted) return;
+      if (ctx.signal.aborted || shownQrAt !== startedAt) return;
       const img = ui.h('img');
       img.alt = '登录二维码';
       img.width = 240;
@@ -67,21 +68,30 @@ const authPanel: WebUiPanel = {
     };
 
     async function load() {
+      const request = ++revision;
       const s = await ctx.invoke<AuthState>('state');
-      if (ctx.signal.aborted) return;
-      polling = s.status === 'pending' || s.status === 'scanned';
+      if (ctx.signal.aborted || request !== revision) return;
+      const cancellable = s.status === 'pending' || s.status === 'scanned';
+      const applying = s.status === 'applying';
+      polling = cancellable || applying;
       body.replaceChildren();
       const row = ui.rowbar();
-      row.append(ui.pill(s.isLogin ? '已登录' : !s.verified && s.status === 'none' ? '尚未核验' : AUTH_TEXT[s.status], s.isLogin ? 'on' : 'off'));
-      if (s.uname) row.append(ui.h('span', null, s.uname));
+      const loggedIn = s.verified && s.isLogin;
+      row.append(ui.pill(!s.verified ? '尚未核验' : loggedIn ? '已登录' : '未登录', loggedIn ? 'on' : 'off'));
+      const progress = AUTH_TEXT[s.status];
+      if (progress) row.append(ui.h('span', null, progress));
+      if (loggedIn && s.uname) row.append(ui.h('span', null, s.uname));
       if (s.expiresAt) row.append(ui.h('span', null, `cookie 有效期至 ${s.expiresAt.slice(0, 10)}`));
       row.append(ui.h('span', 'grow'));
-      row.append(ui.button(s.isLogin ? '重新扫码' : '生成二维码', { variant: 'primary', onClick: () => void act('start') }));
-      row.append(ui.button('核验登录', { onClick: () => void act('refresh') }));
-      if (s.isLogin || s.status !== 'none') row.append(ui.button('登出', { variant: 'danger', onClick: () => void act('logout') }));
+      if (!applying) {
+        row.append(ui.button(loggedIn ? '重新扫码' : '生成二维码', { variant: 'primary', onClick: () => void act('start') }));
+        row.append(ui.button('核验登录', { onClick: () => void act('refresh') }));
+        if (cancellable) row.append(ui.button('取消扫码', { onClick: () => void act('cancel') }));
+        if (loggedIn) row.append(ui.button('登出', { variant: 'danger', onClick: () => void act('logout') }));
+      }
       body.append(row);
       if (s.detail) body.append(ui.msgline(s.detail, s.status === 'error'));
-      await showQr(polling ? s.startedAt : null);
+      await showQr(cancellable ? s.startedAt : null);
     }
 
     ctx.interval(() => { if (polling) void load().catch((e: unknown) => { err.textContent = String(e); }); }, 2000);
@@ -157,6 +167,16 @@ const playerPanel: WebUiPanel = {
     card.body.append(info, err, img);
     let shownAt: string | null = null;
     let url: string | null = null;
+    let stateRequest = 0;
+    let imageRevision = 0;
+    const clearImage = () => {
+      imageRevision++;
+      shownAt = null;
+      img.hidden = true;
+      img.removeAttribute('src');
+      if (url) URL.revokeObjectURL(url);
+      url = null;
+    };
 
     const fmt = (s: number) => {
       const t = Math.max(0, Math.floor(s));
@@ -165,8 +185,9 @@ const playerPanel: WebUiPanel = {
     };
 
     const load = async () => {
+      const request = ++stateRequest;
       const s = await ctx.invoke<PlayerState>('state');
-      if (ctx.signal.aborted) return;
+      if (ctx.signal.aborted || request !== stateRequest) return;
       openBtn.disabled = s.mode !== 'idle';
       closeBtn.disabled = s.mode === 'idle';
       showBtn.disabled = !s.canPresent || s.mode === 'idle';
@@ -181,17 +202,25 @@ const playerPanel: WebUiPanel = {
         { k: '字幕', v: s.subtitle ?? '无' },
         { k: '观察帧', v: `${s.scenes} 张${s.lastMontageAt ? `,最近 ${s.lastMontageAt.slice(11, 19)} ${s.lastMontageCells} 格` : ''}` },
       ]));
-      if (s.lastMontageAt && s.lastMontageAt !== shownAt) {
-        shownAt = s.lastMontageAt;
+      const next = s.mode === 'idle' ? null : s.lastMontageAt;
+      if (next === shownAt) return;
+      clearImage();
+      if (!next) return;
+      shownAt = next;
+      const revision = imageRevision;
+      try {
         const blob = await ctx.invokeBinary('montage');
-        if (ctx.signal.aborted) return;
-        if (url) URL.revokeObjectURL(url);
+        if (ctx.signal.aborted || revision !== imageRevision) return;
         url = URL.createObjectURL(blob);
         img.src = url;
         img.hidden = false;
+      } catch (error) {
+        if (ctx.signal.aborted || revision !== imageRevision) return;
+        clearImage();
+        throw error;
       }
     };
-    ctx.own({ dispose: () => { if (url) URL.revokeObjectURL(url); } });
+    ctx.own({ dispose: clearImage });
     ctx.interval(() => { void load().catch((e: unknown) => { err.textContent = String(e); }); }, 2000);
     void load().catch((e: unknown) => { err.textContent = String(e); });
   },

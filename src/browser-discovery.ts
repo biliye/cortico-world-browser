@@ -109,7 +109,7 @@ async function readToggledPort(browser: KnownBrowser): Promise<{ port: number; w
  * TCP 探活。用 TCP connect 而不是直接开 WebSocket：后者会触发浏览器的远程调试授权弹窗，
  * 探活不该有副作用（与上游同一口径）。
  */
-function tcpAlive(port: number, timeoutMs = 2000): Promise<boolean> {
+export function tcpAlive(port: number, timeoutMs = 2000): Promise<boolean> {
   return new Promise((resolve) => {
     const socket = createConnection(port, '127.0.0.1');
     const done = (result: boolean) => {

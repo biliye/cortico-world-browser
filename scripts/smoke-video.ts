@@ -44,12 +44,18 @@ try {
   const received: {subtitles:number;danmaku:string[]} = {subtitles:0,danmaku:[]};
   video = new VideoBrowser({
     cfg:structuredClone(VIDEO_DEFAULTS),
-    acquire:async () => ({targetId,browserURL:`http://127.0.0.1:${new URL(browser!.wsEndpoint()).port}`}),
+    acquire:async () => ({targetId,browserURL:browser!.wsEndpoint()}),
     touch:() => {},log:() => null,onNavigated:() => {},onLost:() => {},
     onSubtitleTracks:(_,tracks) => {received.subtitles += tracks.length;},
     onDanmaku:entries => {received.danmaku.push(...entries.map(e=>e.content));},
   });
   await video.ensure();
+  const cancelled = new AbortController();
+  const before = page.url();
+  const navigation = video.goto(before + 'cancelled', cancelled.signal);
+  cancelled.abort();
+  await assert.rejects(navigation, {name:'AbortError'});
+  assert.equal(page.url(),before,'cancelled navigation must not reach the page');
   assert.equal((await browser.pages()).length,count,'binding must preserve every other page');
   assert.equal(await untouched.title(),'Keep this page');
   await page.bringToFront();
@@ -66,6 +72,11 @@ try {
     await new Promise(resolve=>setTimeout(resolve,150));
   });
   const frame = await video.sample(640,360,0.8);
+  const pause = new AbortController();
+  const pendingPause = video.pause(pause.signal);
+  pause.abort();
+  await assert.rejects(pendingPause, {name:'AbortError'});
+  assert.equal((await video.playback())?.paused,false);
   assert(frame && frame.gray.length === 64*36 && frame.jpeg.length > 100);
   const image = await video.frame(640,360,0.8);
   assert(image && image.width > 0);
@@ -78,10 +89,16 @@ try {
   for (let n=0;n<50 && (!received.subtitles || !received.danmaku.length);n++) await new Promise(resolve=>setTimeout(resolve,20));
   assert.equal(received.subtitles,1);
   assert.deepEqual(received.danmaku,['local']);
-  await video.applyCookies([{name:'SESSDATA',value:'synthetic-smoke-only',domain:'.bilibili.com',path:'/',httpOnly:true,secure:true}]);
+  await video.applyCookies([
+    {name:'SESSDATA',value:'synthetic-smoke-only',domain:'.bilibili.com',path:'/',httpOnly:true,secure:true},
+    {name:'unrelated',value:'keep',domain:'.notbilibili.com',path:'/',httpOnly:true,secure:true},
+  ]);
   assert((await page.browserContext().cookies()).some(c=>c.name === 'SESSDATA'));
+  await video.stop();
+  assert(!video.connected);
   await video.clearCookies();
   assert(!(await page.browserContext().cookies()).some(c=>c.name === 'SESSDATA'));
+  assert((await page.browserContext().cookies()).some(c=>c.name === 'unrelated' && c.value === 'keep'));
   await video.stop();
   assert(browser.connected);
   assert.equal((await browser.pages()).length,count,'disconnect must not close managed or unrelated pages');

@@ -56,10 +56,24 @@ describe('搜索路由与协议', () => {
   it('升级保留旧默认引擎；新排序去重并补全引擎', async () => {
     cfg.search.order = '';
     cfg.searchEngine = 'sogou';
-    expect(providerOrder('tavily,tavily,bad', 'bing')).toEqual(['tavily', 'deepseek', 'bing', 'sogou', 'baidu']);
+    expect(providerOrder('tavily,tavily,bad', 'bing')).toEqual(['tavily', 'deepseek', 'bing', 'sogou', 'baidu', 'google']);
     const out = await service.search({ query: 'report' }, ctx(), page);
     expect(out.text).toContain('(sogou)');
     expect(pages).toEqual(['sogou']); expect(calls).toHaveLength(0);
+  });
+
+  it('旧配置不向新增引擎转发查询，启用后可以显式或按排序使用 Google', async () => {
+    Reflect.deleteProperty(cfg.search, 'google');
+    Reflect.deleteProperty(cfg.search, 'tavily');
+    expect(service.state().tavilySearchDepth).toBe('basic');
+    expect(service.state().enabled.google).toBe(false);
+    expect((await service.search({query:'x', engine:'google'}, ctx(), page)).failed).toBe(true);
+    cfg.search.google = {enabled:true};
+    cfg.search.order = 'google,bing';
+    await service.search({query:'x'}, ctx(), page);
+    await service.search({query:'x', engine:'google'}, ctx(), page);
+    expect(pages).toEqual(['google','google']);
+    expect(calls).toHaveLength(0);
   });
 
   it('DeepSeek 不依赖浏览器可用，输出来源与长摘要', async () => {
@@ -217,6 +231,31 @@ describe('搜索路由与协议', () => {
 });
 
 describe('抓取与密钥设置', () => {
+  it.each(['deepseek', 'tavily'] as const)('%s 抓取结构错误时切换，有效空结果或指定引擎时停止', async first => {
+    cfg.search.order = first;
+    cfg.search.fallbackEnabled = true;
+    const url = 'https://example.org';
+    const invalid = first === 'deepseek' ? [{}, {content:123}] : [{}, {results:{}}, {results:[{}]}];
+    for (const body of invalid) {
+      calls = [];
+      respond = (call, res) => json(res, calls.length === 1 ? body :
+        call.path === '/extract' ? {results:[{raw_content:'backup'}]} : {content:'backup'});
+      const result = await service.fetchPage({url}, ctx());
+      expect(result.text).toContain('backup');
+      expect(result.text).toContain('已尝试');
+      expect(calls.map(c => c.path)).toEqual(first === 'deepseek' ? ['/v1/tools/fetch','/extract'] : ['/extract','/v1/tools/fetch']);
+      calls = [];
+      expect((await service.fetchPage({url, engine:first}, ctx())).failed).toBe(true);
+      expect(calls).toHaveLength(1);
+    }
+    for (const body of first === 'deepseek' ? [{content:' '}] : [{results:[]}, {results:[{raw_content:''}]}]) {
+      calls = [];
+      respond = (_, res) => json(res, body);
+      expect((await service.fetchPage({url}, ctx())).failed).toBe(true);
+      expect(calls).toHaveLength(1);
+    }
+  });
+
   it.each(['deepseek', 'tavily'] as const)('%s 抓取统一为正文，截断时明确标记', async engine => {
     respond = (_call, res) => json(res, engine === 'deepseek' ? { title: 'Article', content: 'x'.repeat(250) } : { results: [{ url: 'https://example.org', raw_content: 'x'.repeat(250) }], failed_results: [] });
     const out = await service.fetchPage({ engine, url: 'https://example.org', maxChars: 200 }, ctx());
